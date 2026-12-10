@@ -67,7 +67,8 @@ What it does:
 
 Saves are keyed by user id (`Player_$<userId>`), which is the same in every game. So a new game can take everyone's save as-is.
 
-1. Make a restore key with list, read, create and update on the **new** experience. Put it in `.env` as `ROBLOX_RESTORE_KEY`.
+1. Make a restore key on the **new** experience with: List entry keys, Read entry, Create entry, Update entry, and **Create data store**.
+   A new game has no data stores yet, so the restore must be allowed to create them. Put the key in `.env` as `ROBLOX_RESTORE_KEY`.
 2. Dry run:
    ```powershell
    node backup.mjs restore-all --universe live --to-universe <newId> --confirm <newId> --dry-run
@@ -89,4 +90,7 @@ Their save in the game's own data stores must be deleted too. The game does not 
 
 - Export: 37 entries across 9 stores, 0 errors. A second run saved 0, because nothing had changed.
 - Local copy: pull wrote 37 files, about 190 KB. Prune ran.
-- Restore: see the end of the README once the restore key is in.
+- Restore (create path): 1 player plus `restore-all` of PlayerData and Mailbox_v1. Written to scratch keys `<key>_RestoreTest` next to the real saves, so no real save was touched. 28 of 28 were read back and matched the backup.
+- Restore (update path, over an existing save): waiting for Update entry on the restore key.
+
+To test without touching real saves, use `--key-suffix _RestoreTest`. Backups skip these keys (`config.json` skipKeyPatterns).

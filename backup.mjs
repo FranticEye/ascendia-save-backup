@@ -119,10 +119,11 @@ function makeRoblox(apiKey) {
       const body = { value };
       if (users && users.length) body.users = users;
       if (attributes && Object.keys(attributes).length) body.attributes = attributes;
-      if (etag) body.etag = etag;
-      return call('PATCH', `${storePath(u, ds, scope)}/entries/${entryId(key)}?allowMissing=${etag ? 'false' : 'true'}`, {
-        body, limiter: writes,
-      });
+      // A missing entry is created (objects:create); an existing one is replaced only if its etag still
+      // matches (objects:update), so a save written in between is never overwritten.
+      if (!etag) return call('POST', `${storePath(u, ds, scope)}/entries?id=${enc(key)}`, { body, limiter: writes });
+      body.etag = etag;
+      return call('PATCH', `${storePath(u, ds, scope)}/entries/${entryId(key)}`, { body, limiter: writes });
     },
   };
 }
@@ -324,9 +325,17 @@ function restoreTarget(args, src) {
   return dst;
 }
 
-async function restoreOne(rbx, db, row, { dst, toStore, force, dryRun }) {
+// --key-suffix writes to <key><suffix> instead of <key>: a scratch copy next to the real save, for tests.
+function keySuffixArg(args) {
+  const v = args['key-suffix'];
+  if (v === undefined) return '';
+  if (v === true || !/^_[A-Za-z0-9]{1,30}$/.test(String(v))) throw new Error('--key-suffix must look like _RestoreTest');
+  return String(v);
+}
+
+async function restoreOne(rbx, db, row, { dst, toStore, force, dryRun, keySuffix = '' }) {
   const backup = unpackValue(row.data_gz);
-  const key = row.entry_key;
+  const key = row.entry_key + keySuffix;
   const cur = await rbx.getEntry(dst, toStore, key);
   let value = backup;
   if (cur && cur.state !== 'DELETED') {
@@ -375,7 +384,7 @@ async function cmdRestore(args) {
   const row = data[0];
   log(`backup found: ${row.entry_key}, captured ${row.captured_at}, revision ${row.revision_id}`);
   const rbx = makeRoblox(need('ROBLOX_RESTORE_KEY'));
-  const r = await restoreOne(rbx, db, row, { dst, toStore, force: !!args.force, dryRun: !!args['dry-run'] });
+  const r = await restoreOne(rbx, db, row, { dst, toStore, force: !!args.force, dryRun: !!args['dry-run'], keySuffix: keySuffixArg(args) });
   log(`${r.key} -> universe ${dst} / ${toStore}: ${r.result}`);
   if (r.ok === false || r.result.startsWith('skipped')) process.exitCode = 1;
 }
@@ -402,7 +411,7 @@ async function cmdRestoreAll(args) {
       if (row.user_id && forgotten.has(hashUser(row.user_id))) { skipped++; return; }
       total++;
       try {
-        const r = await restoreOne(rbx, db, row, { dst, toStore, force: !!args.force, dryRun: !!args['dry-run'] });
+        const r = await restoreOne(rbx, db, row, { dst, toStore, force: !!args.force, dryRun: !!args['dry-run'], keySuffix: keySuffixArg(args) });
         if (r.ok) good++; else if (r.result.startsWith('skipped')) { skipped++; console.log(`  ${r.key}: ${r.result}`); }
         else if (r.ok === false) { bad++; console.error(`  ! ${r.key}: ${r.result}`); }
       } catch (err) { bad++; console.error(`  ! ${row.entry_key}: ${err.message}`); }
@@ -442,9 +451,9 @@ const HELP = `Ascendia save backup
   node backup.mjs status
   node backup.mjs pull     [--universe <id>]                 newest save of everyone -> local-copy/
   node backup.mjs restore  --universe <src> --user <userId> [--store PlayerData] [--at 2026-12-10T12:00:00Z]
-                           [--to-universe <dst>] [--to-store <name>] [--dry-run] [--force]
+                           [--to-universe <dst>] [--to-store <name>] [--key-suffix _X] [--dry-run] [--force]
   node backup.mjs restore-all --universe <src> --to-universe <dst> --confirm <dst> [--store A,B] [--at ...]
-                           [--to-store <suffix>] [--dry-run] [--force]
+                           [--to-store <suffix>] [--key-suffix _X] [--dry-run] [--force]
   node backup.mjs forget   --user <userId>
 Writes to the live universe also need --allow-live.`;
 

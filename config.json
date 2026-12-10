@@ -17,7 +17,11 @@
     "TradeLog",
     "AdminGrants_v1"
   ],
-  "skipKeyPatterns": ["_Studio", "_QA"],
+  "skipKeyPatterns": [
+    "_Studio",
+    "_QA",
+    "_RestoreTest"
+  ],
   "readsPerMinute": 150,
   "writesPerMinute": 60,
   "localCopyDir": "local-copy"
