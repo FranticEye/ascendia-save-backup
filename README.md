@@ -10,6 +10,12 @@ one player, or everyone into a new game.
   GitHub emails the account owner if a run fails.
 - **What it reads:** the data stores listed in `config.json`, via the Roblox Open Cloud API.
   It never touches the game code. Reads are capped at 150 per minute, because Open Cloud shares the game's data store budget.
+- **Only what changed:** the game writes a list of changed saves to the data store `BackupChanges_v1`
+  (ServerStorage.Services.BackupMarks: online players every 5 min and on leave, market listings, trades, mail).
+  Each run reads only those keys, plus 1/84 of all saves as a slow safety sweep, plus once a day (the 00:17 UTC run)
+  a list of every key to catch new ones. That keeps a live run to a few minutes, well inside GitHub's free 2,000 min/month.
+- **First copy:** a universe's first copy reads everything (live: ~24k entries, ~2.5 h). Start it from GitHub:
+  Actions > Ascendia save backup > Run workflow, `first_copy` = `live`. It resumes where an earlier attempt stopped.
 - **Thinning:** every copy is kept for 7 days, then one per day for 30 days. The newest copy of every save is always kept.
 - **Cost:** $0. A save is about 31 KB as JSON and about 5 KB gzipped. Supabase's free tier gives 500 MB.
   A free project pauses after 7 days with no activity; the 4-hourly runs prevent that.
@@ -42,6 +48,17 @@ node backup.mjs prune                          # thin old copies (the schedule d
 ```
 
 A manual backup can also be started from GitHub: Actions > Ascendia save backup > Run workflow.
+
+## If the game is gone (no Claude needed)
+
+The copies live only outside Roblox: in Supabase (the database) and, after `pull`, on this PC. Roblox losing the game,
+the account or the data stores does not touch them. To get everyone back:
+
+1. Install Node (nodejs.org, LTS) and Git. Clone `FranticEye/ascendia-save-backup` from GitHub.
+2. Make `.env` from `.env.example`: `SUPABASE_URL` and `SUPABASE_SECRET_KEY` (Supabase > Project Settings > API keys),
+   and `ROBLOX_RESTORE_KEY` made on the new game as in "Restore everyone" below.
+3. `node backup.mjs pull` first, so you also hold a local copy.
+4. Follow "Restore everyone" below (dry run, then the real run).
 
 ## Restore one player
 
@@ -84,7 +101,14 @@ node backup.mjs forget --user 123456
 ```
 
 This deletes every backup row and local file for that user, and future exports skip them. They are stored only as a hash.
-Their save in the game's own data stores must be deleted too. The game does not handle that yet.
+Their save in the game's own data stores must be deleted too.
+
+Three ways to trigger it, all with the same result:
+- **Automatic from the game:** call `require(ServerStorage.Services.BackupMarks).RequestErase(userId)` on the server
+  (for example from the in-game wipe). The next 4-hourly run deletes that player from every backup copy.
+- **GitHub:** Actions > Ascendia save backup > Run workflow, enter the id in `forget_user`.
+  Or from a terminal: `gh workflow run backup.yml -R FranticEye/ascendia-save-backup -f forget_user=123456`.
+- **This PC:** `node backup.mjs forget --user 123456`.
 
 ## Tested (2026-12-10, Testing universe 10779725210)
 
@@ -95,5 +119,8 @@ Their save in the game's own data stores must be deleted too. The game does not 
 - GitHub Actions: the first run (repo FranticEye/ascendia-save-backup, private) read 37 entries with 0 errors, then pruned.
 
 The 28 `_RestoreTest` scratch keys remain in the Testing stores. The restore key has no delete permission, and the game never loads these keys.
+
+- Changed-only export (Testing, 2026-12-10): BackupMarks wrote 3 player marks and one erase request; the next run read
+  exactly those 3 saves (13 reads in all) and carried out the erase.
 
 To test without touching real saves, use `--key-suffix _RestoreTest`. Backups skip these keys (`config.json` skipKeyPatterns).

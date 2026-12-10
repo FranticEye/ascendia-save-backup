@@ -260,6 +260,8 @@ async function cmdExport(args) {
     `/backup_runs?select=started_at&universe_id=eq.${u}&status=in.(ok,partial)&order=started_at.desc&limit=1`);
   const since = prev[0] ? Date.parse(prev[0].started_at) : null;
   const full = !!args.full || !since || !CONFIG.changeTracking;
+  // A first copy that has not finished yet (no ok run) carries on where the last attempt stopped.
+  const resume = !!args.resume || (!args.full && !since);
   const nSlices = CONFIG.sweepSlices || 84;
   const slot = Math.floor(Date.now() / (4 * 3600e3)) % nSlices;
   const listDue = !!args.list || new Date().getUTCHours() < 4;
@@ -289,8 +291,8 @@ async function cmdExport(args) {
       const listed = await rbx.listKeys(u, ds);
       if (listed === null) { t.missing.push(ds); continue; }
       // --resume: a full copy that was interrupted skips the entries it already copied.
-      keys = args.resume ? listed.filter((k) => !known.has(k)) : listed;
-      detail = args.resume ? `${listed.length} keys, ${listed.length - keys.length} already copied` : `${listed.length} keys`;
+      keys = resume ? listed.filter((k) => !known.has(k)) : listed;
+      detail = resume ? `${listed.length} keys, ${listed.length - keys.length} already copied` : `${listed.length} keys`;
     } else {
       const marked = marks.byStore.get(ds) || new Set();
       const want = new Set(marked);
