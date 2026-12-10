@@ -58,6 +58,7 @@ class Limiter {
 function makeRoblox(apiKey) {
   const reads = new Limiter(CONFIG.readsPerMinute || 150);
   const writes = new Limiter(CONFIG.writesPerMinute || 60);
+  const lists = new Limiter(CONFIG.listsPerMinute || 200);
   const base = 'https://apis.roblox.com/cloud/v2';
   const enc = encodeURIComponent;
   const storePath = (u, ds, scope) =>
@@ -100,7 +101,7 @@ function makeRoblox(apiKey) {
       let token = '';
       do {
         const q = `?maxPageSize=256${token ? `&pageToken=${enc(token)}` : ''}`;
-        const r = await call('GET', `${storePath(u, ds, scope)}/entries${q}`, { limiter: reads, allow404: true });
+        const r = await call('GET', `${storePath(u, ds, scope)}/entries${q}`, { limiter: lists, allow404: true });
         if (!r) return null; // store doesn't exist
         // The unscoped list returns ids as "<scope>/<key>" (e.g. "global/Player_$1"): keep the key.
         for (const e of r.dataStoreEntries || []) {
@@ -215,6 +216,37 @@ async function pool(items, n, fn) {
 }
 
 // ---------- export ----------
+// Two ways a store is read:
+//  full   - list every key and read every entry (small stores, first copies, --full).
+//  marked - read only what the game marked as changed since the last run (BackupChanges_v1, written by the
+//           game's BackupMarks module), plus a rotating slice of known keys (every key re-checked every
+//           sweepSlices runs), plus, once a day, any listed key that has never been backed up.
+const sliceOf = (key, n) => createHash('md5').update(key).digest().readUInt32BE(0) % n;
+
+async function readChangeMarks(rbx, u, sinceMs) {
+  const ct = CONFIG.changeTracking;
+  const nowH = Math.floor(Date.now() / 3600e3);
+  const fromH = Math.max(Math.floor(sinceMs / 3600e3) - 1, nowH - ct.ringHours + 1);
+  const byStore = new Map();
+  let buckets = 0;
+  for (let h = fromH; h <= nowH; h++) {
+    for (let sh = 0; sh < ct.shards; sh++) {
+      const e = await rbx.getEntry(u, ct.store, `h${h % ct.ringHours}_${sh}`);
+      if (!e || !e.value || e.value.h !== h) continue;
+      buckets++;
+      for (const mark of e.value.k || []) {
+        for (const [ds, prefix] of CONFIG.markCodes[String(mark)[0]] || []) {
+          if (!byStore.has(ds)) byStore.set(ds, new Set());
+          byStore.get(ds).add(prefix + String(mark).slice(1));
+        }
+      }
+    }
+  }
+  const erase = await rbx.getEntry(u, ct.store, ct.eraseKey);
+  const eraseIds = (erase?.value?.list || []).map((r) => Number(r.u)).filter((n) => Number.isInteger(n) && n > 0);
+  return { byStore, buckets, hours: nowH - fromH + 1, eraseIds };
+}
+
 async function cmdExport(args) {
   const u = universeArg(args.universe);
   const rbx = makeRoblox(need('ROBLOX_BACKUP_KEY'));
@@ -223,27 +255,70 @@ async function cmdExport(args) {
   const skip = (CONFIG.skipKeyPatterns || []).map((p) => new RegExp(p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   const runId = `${new Date().toISOString().replace(/\.\d+Z$/, 'Z')}-${u}`;
   const forgotten = await db.forgottenHashes();
-  await db.call('POST', '/backup_runs', { body: { run_id: runId, universe_id: u }, prefer: 'return=minimal' });
-  log(`export ${runId}: ${stores.length} data stores`);
 
-  const t = { stores: 0, seen: 0, fresh: 0, errors: 0, missing: [] };
+  const { data: prev } = await db.call('GET',
+    `/backup_runs?select=started_at&universe_id=eq.${u}&status=in.(ok,partial)&order=started_at.desc&limit=1`);
+  const since = prev[0] ? Date.parse(prev[0].started_at) : null;
+  const full = !!args.full || !since || !CONFIG.changeTracking;
+  const nSlices = CONFIG.sweepSlices || 84;
+  const slot = Math.floor(Date.now() / (4 * 3600e3)) % nSlices;
+  const listDue = !!args.list || new Date().getUTCHours() < 4;
+
+  await db.call('POST', '/backup_runs', { body: { run_id: runId, universe_id: u }, prefer: 'return=minimal' });
+  let marks = null;
+  if (!full) {
+    marks = await readChangeMarks(rbx, u, since);
+    for (const id of marks.eraseIds) {
+      if (forgotten.has(hashUser(id))) continue;
+      await forgetUser(db, id);
+      forgotten.add(hashUser(id));
+    }
+  }
+  const how = full ? 'full read'
+    : `changes since ${new Date(since).toISOString()} (${marks.buckets} mark buckets over ${marks.hours} h), ` +
+      `sweep slice ${slot}/${nSlices}${listDue ? ', daily new-key list' : ''}`;
+  log(`export ${runId}: ${stores.length} data stores, ${how}`);
+
+  const t = { stores: 0, seen: 0, fresh: 0, errors: 0, missing: [], reads: 0 };
   for (const ds of stores) {
-    const keys = await rbx.listKeys(u, ds);
-    if (keys === null) { t.missing.push(ds); continue; }
-    t.stores++;
+    const mode = full ? 'full' : (CONFIG.storeModes?.[ds] || 'full');
     const known = await db.latestRevisions(u, ds);
+    let keys;
+    let detail;
+    if (mode === 'full') {
+      const listed = await rbx.listKeys(u, ds);
+      if (listed === null) { t.missing.push(ds); continue; }
+      // --resume: a full copy that was interrupted skips the entries it already copied.
+      keys = args.resume ? listed.filter((k) => !known.has(k)) : listed;
+      detail = args.resume ? `${listed.length} keys, ${listed.length - keys.length} already copied` : `${listed.length} keys`;
+    } else {
+      const marked = marks.byStore.get(ds) || new Set();
+      const want = new Set(marked);
+      let sliced = 0, unseen = 0;
+      for (const k of known.keys()) if (sliceOf(k, nSlices) === slot && !want.has(k)) { want.add(k); sliced++; }
+      if (listDue) {
+        const listed = await rbx.listKeys(u, ds);
+        if (listed === null && known.size === 0) { t.missing.push(ds); continue; }
+        for (const k of listed || []) if (!known.has(k) && !want.has(k)) { want.add(k); unseen++; }
+      }
+      keys = [...want];
+      detail = `${marked.size} marked + ${sliced} sweep${listDue ? ` + ${unseen} never backed up` : ''}`;
+    }
+    t.stores++;
     const wanted = keys.filter((k) => !skip.some((re) => re.test(k)));
     let buf = [];
     let fresh = 0, errs = 0;
     const flush = async () => { const b = buf; buf = []; await db.insertBackups(b); };
     await pool(wanted, 4, async (key) => {
       try {
+        t.reads++;
         const e = await rbx.getEntry(u, ds, key);
-        if (!e) throw new Error('listed but could not be read (404)');
+        if (!e) { if (mode === 'full') throw new Error('listed but could not be read (404)'); return; } // marked, now gone
         if (e.state === 'DELETED') return;
         t.seen++;
         const uid = userIdOf(key, e);
         if (uid && forgotten.has(hashUser(uid))) return;
+        if (!uid && keyHasForgottenId(key, forgotten)) return;
         if (known.get(key) === e.revisionId) return;
         const json = JSON.stringify(e.value);
         buf.push({
@@ -261,17 +336,20 @@ async function cmdExport(args) {
     });
     await flush();
     t.fresh += fresh; t.errors += errs;
-    log(`  ${ds}: ${wanted.length} keys (${keys.length - wanted.length} Studio/QA skipped), ${fresh} new or changed, ${errs} errors`);
+    log(`  ${ds} [${mode}]: ${detail}, ${keys.length - wanted.length} Studio/QA skipped, ${fresh} new or changed, ${errs} errors`);
   }
 
   const status = t.errors === 0 ? 'ok' : t.seen > 0 ? 'partial' : 'failed';
-  const note = t.missing.length ? `not found: ${t.missing.join(', ')}` : null;
+  const bits = [full ? 'full' : 'changes'];
+  if (t.missing.length) bits.push(`not found: ${t.missing.join(', ')}`);
+  if (marks?.eraseIds.length) bits.push(`erase requests: ${marks.eraseIds.length}`);
+  const note = bits.join('; ');
   await db.call('PATCH', `/backup_runs?run_id=eq.${encodeURIComponent(runId)}`, {
     body: { finished_at: new Date().toISOString(), status, stores: t.stores, entries_seen: t.seen,
             entries_new: t.fresh, errors: t.errors, note },
     prefer: 'return=minimal',
   });
-  log(`done: ${status}. ${t.seen} entries read, ${t.fresh} saved, ${t.errors} errors.${note ? ' ' + note : ''}`);
+  log(`done: ${status}. ${t.reads} reads, ${t.seen} entries found, ${t.fresh} saved, ${t.errors} errors. ${note}`);
   if (status !== 'ok') process.exitCode = 1;
 }
 
@@ -426,27 +504,38 @@ async function cmdForget(args) {
   if (args.user === undefined || args.user === true) throw new Error('--user <userId> is required');
   const uid = Number(args.user);
   if (!Number.isInteger(uid) || uid <= 0) throw new Error('bad --user');
-  const db = makeSupa();
+  await forgetUser(makeSupa(), uid);
+  log('Also delete their save in the game\'s data stores (Roblox requires both).');
+}
+
+// Keys like a TradeLog "<a>_<b>_<time>" hold user ids with no user_id column: match whole numbers only,
+// so forgetting 123 never touches 51123456.
+const idInKey = (uid) => new RegExp(`(^|[^0-9])${uid}([^0-9]|$)`);
+function keyHasForgottenId(key, forgotten) {
+  for (const m of String(key).match(/\d{3,}/g) || []) if (forgotten.has(hashUser(Number(m)))) return true;
+  return false;
+}
+
+async function forgetUser(db, uid) {
   await db.call('POST', '/forgotten_users?on_conflict=user_hash', {
     body: { user_hash: hashUser(uid) }, prefer: 'resolution=ignore-duplicates,return=minimal',
   });
   const a = await db.call('DELETE', `/save_backups?user_id=eq.${uid}`, { prefer: 'return=minimal,count=exact' });
-  const b = await db.call('DELETE', `/save_backups?user_id=is.null&entry_key=like.*${uid}*`, { prefer: 'return=minimal,count=exact' });
+  const b = await db.call('DELETE', `/save_backups?user_id=is.null&entry_key=match.${encodeURIComponent(`(^|[^0-9])${uid}([^0-9]|$)`)}`, { prefer: 'return=minimal,count=exact' });
   const n = (h) => Number(h.get('content-range')?.split('/')[1] || 0);
   let files = 0;
   const root = join(HERE, CONFIG.localCopyDir || 'local-copy');
   const walk = (d) => { if (!existsSync(d)) return; for (const f of readdirSync(d, { withFileTypes: true })) {
     const p = join(d, f.name);
-    if (f.isDirectory()) walk(p); else if (decodeURIComponent(f.name).includes(String(uid))) { rmSync(p); files++; }
+    if (f.isDirectory()) walk(p); else if (idInKey(uid).test(decodeURIComponent(f.name))) { rmSync(p); files++; }
   } };
   walk(root);
   log(`forget ${uid}: ${n(a.headers) + n(b.headers)} backup rows and ${files} local files deleted; future exports skip them.`);
-  log('Also delete their save in the game\'s data stores (Roblox requires both).');
 }
 
 // ---------- main ----------
 const HELP = `Ascendia save backup
-  node backup.mjs export   --universe testing|live|<id> [--store A,B]
+  node backup.mjs export   --universe testing|live|<id> [--store A,B] [--full] [--list] [--resume]
   node backup.mjs prune
   node backup.mjs status
   node backup.mjs pull     [--universe <id>]                 newest save of everyone -> local-copy/

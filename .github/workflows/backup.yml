@@ -3,7 +3,16 @@ name: Ascendia save backup
 on:
   schedule:
     - cron: "17 */4 * * *"   # every 4 hours, at :17 past (UTC)
-  workflow_dispatch: {}      # "Run workflow" button for a manual backup
+  workflow_dispatch:         # "Run workflow" button: a backup now, or erase one player
+    inputs:
+      forget_user:
+        description: "Roblox user id to ERASE from every backup copy (right to erasure). Leave empty for a normal backup."
+        required: false
+        default: ""
+      first_copy:
+        description: "Full first copy of one universe (testing or live). Resumes: entries already copied are skipped."
+        required: false
+        default: ""
 
 concurrency:
   group: save-backup
@@ -12,17 +21,36 @@ concurrency:
 jobs:
   backup:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: ${{ inputs.first_copy != '' && 240 || 30 }}
+    env:
+      ROBLOX_BACKUP_KEY: ${{ secrets.ROBLOX_BACKUP_KEY }}
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Export saves
+
+      - name: Erase one player from all backups
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.forget_user != '' }}
         env:
-          ROBLOX_BACKUP_KEY: ${{ secrets.ROBLOX_BACKUP_KEY }}
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          FORGET_USER: ${{ inputs.forget_user }}
+        run: |
+          if ! [[ "$FORGET_USER" =~ ^[0-9]{1,20}$ ]]; then echo "forget_user must be a numeric Roblox user id"; exit 1; fi
+          node backup.mjs forget --user "$FORGET_USER"
+
+      - name: Full first copy (resumable)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.first_copy != '' && inputs.forget_user == '' }}
+        env:
+          FIRST_COPY: ${{ inputs.first_copy }}
+        run: |
+          if ! [[ "$FIRST_COPY" =~ ^(testing|live)$ ]]; then echo "first_copy must be testing or live"; exit 1; fi
+          node backup.mjs export --universe "$FIRST_COPY" --full --resume
+
+      - name: Export saves
+        if: ${{ github.event_name != 'workflow_dispatch' || (inputs.forget_user == '' && inputs.first_copy == '') }}
+        env:
           UNIVERSES: ${{ vars.BACKUP_UNIVERSES }}
         run: |
           status=0

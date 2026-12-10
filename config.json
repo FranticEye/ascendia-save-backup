@@ -24,5 +24,43 @@
   ],
   "readsPerMinute": 150,
   "writesPerMinute": 60,
-  "localCopyDir": "local-copy"
+  "localCopyDir": "local-copy",
+  "listsPerMinute": 200,
+  "changeTracking": {
+    "store": "BackupChanges_v1",
+    "ringHours": 168,
+    "shards": 8,
+    "eraseKey": "erase"
+  },
+  "storeModes": {
+    "PlayerData": "marked",
+    "Mailbox_v1": "marked",
+    "MarketListings_v1": "marked",
+    "TradeLog": "marked"
+  },
+  "markCodes": {
+    "P": [
+      [
+        "PlayerData",
+        "Player_$"
+      ],
+      [
+        "Mailbox_v1",
+        "U"
+      ]
+    ],
+    "M": [
+      [
+        "MarketListings_v1",
+        ""
+      ]
+    ],
+    "T": [
+      [
+        "TradeLog",
+        ""
+      ]
+    ]
+  },
+  "sweepSlices": 84
 }
