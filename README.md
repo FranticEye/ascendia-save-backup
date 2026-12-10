@@ -91,6 +91,9 @@ Their save in the game's own data stores must be deleted too. The game does not 
 - Export: 37 entries across 9 stores, 0 errors. A second run saved 0, because nothing had changed.
 - Local copy: pull wrote 37 files, about 190 KB. Prune ran.
 - Restore (create path): 1 player plus `restore-all` of PlayerData and Mailbox_v1. Written to scratch keys `<key>_RestoreTest` next to the real saves, so no real save was touched. 28 of 28 were read back and matched the backup.
-- Restore (update path, over an existing save): waiting for Update entry on the restore key.
+- Restore (update path, over an existing save): the same 28 overwritten; a pre-restore copy was kept for each and all 28 verified.
+- GitHub Actions: the first run (repo FranticEye/ascendia-save-backup, private) read 37 entries with 0 errors, then pruned.
+
+The 28 `_RestoreTest` scratch keys remain in the Testing stores. The restore key has no delete permission, and the game never loads these keys.
 
 To test without touching real saves, use `--key-suffix _RestoreTest`. Backups skip these keys (`config.json` skipKeyPatterns).
