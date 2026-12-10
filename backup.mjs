@@ -1,0 +1,456 @@
+#!/usr/bin/env node
+// Ascendia save backup: copies Roblox data store entries to Supabase, restores them, forgets players.
+// Node 20.12+ (uses fetch, zlib, process.loadEnvFile). No npm packages.
+// Usage: see README.md, or `node backup.mjs help`.
+
+import { gzipSync, gunzipSync } from 'node:zlib';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, writeFileSync, readdirSync, rmSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const ENV_FILE = join(HERE, '.env');
+if (existsSync(ENV_FILE)) process.loadEnvFile(ENV_FILE);
+const CONFIG = JSON.parse(readFileSync(join(HERE, 'config.json'), 'utf8'));
+const LIVE_UNIVERSE = Number(CONFIG.universes.live);
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
+
+// ---------- args ----------
+function parseArgs(argv) {
+  const out = { _: [] };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith('--')) {
+      const k = a.slice(2);
+      const v = argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[++i] : true;
+      out[k] = v;
+    } else out._.push(a);
+  }
+  return out;
+}
+function universeArg(v, name = 'universe') {
+  if (v === undefined || v === true) throw new Error(`--${name} is required (a universe id, or "testing" / "live")`);
+  const n = CONFIG.universes[v] ?? Number(v);
+  if (!Number.isFinite(Number(n)) || Number(n) <= 0) throw new Error(`--${name}: bad universe "${v}"`);
+  return Number(n);
+}
+function need(name) {
+  const v = process.env[name];
+  if (!v || !v.trim()) throw new Error(`${name} is not set (fill it in .env, or as a GitHub secret)`);
+  return v.trim();
+}
+
+// ---------- rate limiter ----------
+class Limiter {
+  constructor(perMinute) { this.gap = 60000 / perMinute; this.next = 0; }
+  async wait() {
+    const now = Date.now();
+    const t = Math.max(now, this.next);
+    this.next = t + this.gap;
+    if (t > now) await sleep(t - now);
+  }
+}
+
+// ---------- Roblox Open Cloud (data stores v2) ----------
+function makeRoblox(apiKey) {
+  const reads = new Limiter(CONFIG.readsPerMinute || 150);
+  const writes = new Limiter(CONFIG.writesPerMinute || 60);
+  const base = 'https://apis.roblox.com/cloud/v2';
+  const enc = encodeURIComponent;
+  const storePath = (u, ds, scope) =>
+    `/universes/${u}/data-stores/${enc(ds)}` + (scope && scope !== 'global' ? `/scopes/${enc(scope)}` : '');
+  const entryId = (key) => enc(key) + (key.includes('@') ? '@latest' : '');
+
+  async function call(method, path, { body, limiter, allow404 = false } = {}) {
+    let lastErr;
+    for (let attempt = 0; attempt < 7; attempt++) {
+      await limiter.wait();
+      let res;
+      try {
+        res = await fetch(base + path, {
+          method,
+          headers: { 'x-api-key': apiKey, ...(body ? { 'content-type': 'application/json' } : {}) },
+          body: body ? JSON.stringify(body) : undefined,
+        });
+      } catch (e) { lastErr = e; await sleep(2000 * 2 ** attempt); continue; }
+      if (res.status === 429 || res.status >= 500) {
+        const ra = Number(res.headers.get('retry-after')) || 0;
+        lastErr = new Error(`Roblox ${method} -> ${res.status}`);
+        await sleep(Math.max(ra * 1000, 2000 * 2 ** attempt));
+        continue;
+      }
+      const text = await res.text();
+      if (res.status === 404 && allow404) return null;
+      if (!res.ok) {
+        const err = new Error(`Roblox ${method} ${decodeURIComponent(path)} -> ${res.status}: ${text.slice(0, 300)}`);
+        err.status = res.status;
+        throw err;
+      }
+      return text ? JSON.parse(text) : null;
+    }
+    throw lastErr || new Error('Roblox request failed');
+  }
+
+  return {
+    async listKeys(u, ds, scope = 'global') {
+      const keys = [];
+      let token = '';
+      do {
+        const q = `?maxPageSize=256${token ? `&pageToken=${enc(token)}` : ''}`;
+        const r = await call('GET', `${storePath(u, ds, scope)}/entries${q}`, { limiter: reads, allow404: true });
+        if (!r) return null; // store doesn't exist
+        // The unscoped list returns ids as "<scope>/<key>" (e.g. "global/Player_$1"): keep the key.
+        for (const e of r.dataStoreEntries || []) {
+          const id = String(e.id);
+          const slash = id.indexOf('/');
+          keys.push(scope === 'global' && slash >= 0 && id.slice(0, slash) === 'global' ? id.slice(slash + 1) : id);
+        }
+        token = r.nextPageToken || '';
+      } while (token);
+      return keys;
+    },
+    getEntry(u, ds, key, scope = 'global') {
+      return call('GET', `${storePath(u, ds, scope)}/entries/${entryId(key)}`, { limiter: reads, allow404: true });
+    },
+    putEntry(u, ds, key, { value, users, attributes, etag }, scope = 'global') {
+      const body = { value };
+      if (users && users.length) body.users = users;
+      if (attributes && Object.keys(attributes).length) body.attributes = attributes;
+      if (etag) body.etag = etag;
+      return call('PATCH', `${storePath(u, ds, scope)}/entries/${entryId(key)}?allowMissing=${etag ? 'false' : 'true'}`, {
+        body, limiter: writes,
+      });
+    },
+  };
+}
+
+// ---------- Supabase (PostgREST) ----------
+function makeSupa() {
+  const url = need('SUPABASE_URL').replace(/\/+$/, '').replace(/\/rest\/v1$/, '') + '/rest/v1';
+  const key = need('SUPABASE_SECRET_KEY');
+  const auth = key.startsWith('sb_') ? { apikey: key } : { apikey: key, authorization: `Bearer ${key}` };
+
+  async function call(method, path, { body, prefer, headers = {} } = {}) {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      let res;
+      try {
+        res = await fetch(url + path, {
+          method,
+          headers: { ...auth, 'content-type': 'application/json', ...(prefer ? { prefer } : {}), ...headers },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        });
+      } catch (e) { if (attempt === 4) throw e; await sleep(1500 * 2 ** attempt); continue; }
+      if (res.status >= 500 || res.status === 429) { await sleep(1500 * 2 ** attempt); continue; }
+      const text = await res.text();
+      if (!res.ok) throw new Error(`Supabase ${method} ${path.split('?')[0]} -> ${res.status}: ${text.slice(0, 300)}`);
+      return { data: text ? JSON.parse(text) : null, headers: res.headers };
+    }
+    throw new Error(`Supabase ${method} ${path.split('?')[0]} kept failing`);
+  }
+
+  async function selectAll(path, pageSize = 500) {
+    const rows = [];
+    for (let offset = 0; ; offset += pageSize) {
+      const sep = path.includes('?') ? '&' : '?';
+      const { data } = await call('GET', `${path}${sep}limit=${pageSize}&offset=${offset}`);
+      rows.push(...data);
+      if (data.length < pageSize) return rows;
+    }
+  }
+
+  return {
+    call,
+    selectAll,
+    async insertBackups(rows) {
+      if (!rows.length) return;
+      await call('POST', '/save_backups?on_conflict=universe_id,datastore,scope,entry_key,revision_id', {
+        body: rows, prefer: 'resolution=ignore-duplicates,return=minimal',
+      });
+    },
+    async latestRevisions(u, ds) {
+      const rows = await selectAll(
+        `/latest_revisions?select=entry_key,revision_id&universe_id=eq.${u}&datastore=eq.${encodeURIComponent(ds)}&scope=eq.global&order=entry_key`);
+      return new Map(rows.map((r) => [r.entry_key, r.revision_id]));
+    },
+    async forgottenHashes() {
+      const rows = await selectAll('/forgotten_users?select=user_hash&order=user_hash');
+      return new Set(rows.map((r) => r.user_hash));
+    },
+  };
+}
+
+// ---------- helpers ----------
+const hashUser = (id) => createHash('sha256').update(`ascendia-user:${id}`).digest('hex');
+const packValue = (v) => gzipSync(Buffer.from(JSON.stringify(v), 'utf8')).toString('base64');
+const unpackValue = (b64) => JSON.parse(gunzipSync(Buffer.from(b64, 'base64')).toString('utf8'));
+const isProfile = (v) => v && typeof v === 'object' && 'Data' in v && 'MetaData' in v;
+
+function userIdOf(key, entry) {
+  for (const u of entry?.users || []) {
+    const m = String(u).match(/(\d+)\s*$/);
+    if (m) return Number(m[1]);
+  }
+  const m = key.match(/^Player_\$?(\d+)/);
+  return m ? Number(m[1]) : null;
+}
+
+function canonical(v) {
+  if (Array.isArray(v)) return '[' + v.map(canonical).join(',') + ']';
+  if (v && typeof v === 'object') {
+    return '{' + Object.keys(v).sort().map((k) => JSON.stringify(k) + ':' + canonical(v[k])).join(',') + '}';
+  }
+  return JSON.stringify(v);
+}
+
+async function pool(items, n, fn) {
+  let i = 0;
+  const workers = Array.from({ length: Math.min(n, items.length) }, async () => {
+    while (i < items.length) { const idx = i++; await fn(items[idx], idx); }
+  });
+  await Promise.all(workers);
+}
+
+// ---------- export ----------
+async function cmdExport(args) {
+  const u = universeArg(args.universe);
+  const rbx = makeRoblox(need('ROBLOX_BACKUP_KEY'));
+  const db = makeSupa();
+  const stores = args.store ? String(args.store).split(',') : CONFIG.dataStores;
+  const skip = (CONFIG.skipKeyPatterns || []).map((p) => new RegExp(p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  const runId = `${new Date().toISOString().replace(/\.\d+Z$/, 'Z')}-${u}`;
+  const forgotten = await db.forgottenHashes();
+  await db.call('POST', '/backup_runs', { body: { run_id: runId, universe_id: u }, prefer: 'return=minimal' });
+  log(`export ${runId}: ${stores.length} data stores`);
+
+  const t = { stores: 0, seen: 0, fresh: 0, errors: 0, missing: [] };
+  for (const ds of stores) {
+    const keys = await rbx.listKeys(u, ds);
+    if (keys === null) { t.missing.push(ds); continue; }
+    t.stores++;
+    const known = await db.latestRevisions(u, ds);
+    const wanted = keys.filter((k) => !skip.some((re) => re.test(k)));
+    let buf = [];
+    let fresh = 0, errs = 0;
+    const flush = async () => { const b = buf; buf = []; await db.insertBackups(b); };
+    await pool(wanted, 4, async (key) => {
+      try {
+        const e = await rbx.getEntry(u, ds, key);
+        if (!e) throw new Error('listed but could not be read (404)');
+        if (e.state === 'DELETED') return;
+        t.seen++;
+        const uid = userIdOf(key, e);
+        if (uid && forgotten.has(hashUser(uid))) return;
+        if (known.get(key) === e.revisionId) return;
+        const json = JSON.stringify(e.value);
+        buf.push({
+          universe_id: u, datastore: ds, scope: 'global', entry_key: key, user_id: uid,
+          revision_id: e.revisionId, revision_time: e.revisionCreateTime || null, run_id: runId,
+          size_bytes: Buffer.byteLength(json), users: e.users || null, attributes: e.attributes ?? null,
+          data_gz: gzipSync(Buffer.from(json, 'utf8')).toString('base64'),
+        });
+        fresh++;
+        if (buf.length >= 25) await flush();
+      } catch (err) {
+        errs++;
+        console.error(`  ! ${ds}/${key}: ${err.message}`);
+      }
+    });
+    await flush();
+    t.fresh += fresh; t.errors += errs;
+    log(`  ${ds}: ${wanted.length} keys (${keys.length - wanted.length} Studio/QA skipped), ${fresh} new or changed, ${errs} errors`);
+  }
+
+  const status = t.errors === 0 ? 'ok' : t.seen > 0 ? 'partial' : 'failed';
+  const note = t.missing.length ? `not found: ${t.missing.join(', ')}` : null;
+  await db.call('PATCH', `/backup_runs?run_id=eq.${encodeURIComponent(runId)}`, {
+    body: { finished_at: new Date().toISOString(), status, stores: t.stores, entries_seen: t.seen,
+            entries_new: t.fresh, errors: t.errors, note },
+    prefer: 'return=minimal',
+  });
+  log(`done: ${status}. ${t.seen} entries read, ${t.fresh} saved, ${t.errors} errors.${note ? ' ' + note : ''}`);
+  if (status !== 'ok') process.exitCode = 1;
+}
+
+// ---------- prune ----------
+async function cmdPrune() {
+  const db = makeSupa();
+  const { data } = await db.call('POST', '/rpc/prune_backups', { body: {} });
+  log(`prune: removed ${data} old copies`);
+}
+
+// ---------- status ----------
+async function cmdStatus() {
+  const db = makeSupa();
+  const { data: runs } = await db.call('GET', '/backup_runs?select=*&order=started_at.desc&limit=10');
+  console.log('Last runs:');
+  for (const r of runs) {
+    console.log(`  ${r.run_id}  ${r.status.padEnd(7)} read ${r.entries_seen}, saved ${r.entries_new}, errors ${r.errors}${r.note ? '  (' + r.note + ')' : ''}`);
+  }
+  const { headers } = await db.call('HEAD', '/save_backups?select=id', { prefer: 'count=exact' });
+  const { headers: h2 } = await db.call('HEAD', '/latest_backups?select=id', { prefer: 'count=exact' });
+  console.log(`Stored copies: ${headers.get('content-range')?.split('/')[1]}  (entries with a backup: ${h2.get('content-range')?.split('/')[1]})`);
+}
+
+// ---------- local copy ----------
+async function cmdPull(args) {
+  const db = makeSupa();
+  const root = join(HERE, CONFIG.localCopyDir || 'local-copy');
+  const filter = args.universe ? `&universe_id=eq.${universeArg(args.universe)}` : '';
+  const rows = await db.selectAll(
+    `/latest_backups?select=universe_id,datastore,entry_key,user_id,revision_id,captured_at,data_gz${filter}&order=universe_id,datastore,entry_key`, 200);
+  const index = [];
+  for (const r of rows) {
+    const dir = join(root, String(r.universe_id), r.datastore);
+    mkdirSync(dir, { recursive: true });
+    const file = encodeURIComponent(r.entry_key) + '.json.gz';
+    writeFileSync(join(dir, file), Buffer.from(r.data_gz, 'base64'));
+    index.push({ universe_id: r.universe_id, datastore: r.datastore, entry_key: r.entry_key, user_id: r.user_id,
+                 revision_id: r.revision_id, captured_at: r.captured_at, file: join(String(r.universe_id), r.datastore, file) });
+  }
+  mkdirSync(root, { recursive: true });
+  writeFileSync(join(root, 'index.json'), JSON.stringify({ pulled_at: new Date().toISOString(), entries: index }, null, 1));
+  log(`pull: ${rows.length} newest saves written to ${root}`);
+}
+
+// ---------- restore ----------
+function restoreTarget(args, src) {
+  const dst = args['to-universe'] ? universeArg(args['to-universe'], 'to-universe') : src;
+  if (dst === LIVE_UNIVERSE && !args['allow-live']) {
+    throw new Error('Refusing to write to the live game without --allow-live (and the owner\'s yes).');
+  }
+  return dst;
+}
+
+async function restoreOne(rbx, db, row, { dst, toStore, force, dryRun }) {
+  const backup = unpackValue(row.data_gz);
+  const key = row.entry_key;
+  const cur = await rbx.getEntry(dst, toStore, key);
+  let value = backup;
+  if (cur && cur.state !== 'DELETED') {
+    if (isProfile(cur.value) && cur.value.MetaData?.ActiveSession && !force) {
+      return { key, result: 'skipped: player is in a game (session lock). Kick them or wait, or use --force' };
+    }
+    if (isProfile(cur.value) && isProfile(backup)) value = { ...cur.value, Data: backup.Data };
+    if (!dryRun) {
+      const json = JSON.stringify(cur.value);
+      await db.insertBackups([{
+        universe_id: dst, datastore: toStore, scope: 'global', entry_key: key, user_id: row.user_id,
+        revision_id: cur.revisionId, revision_time: cur.revisionCreateTime || null,
+        run_id: `pre-restore-${new Date().toISOString()}`, size_bytes: Buffer.byteLength(json),
+        users: cur.users || null, attributes: cur.attributes ?? null, data_gz: packValue(cur.value),
+      }]);
+    }
+  } else if (isProfile(backup)) {
+    value = { ...backup, MetaData: { ...backup.MetaData } };
+    delete value.MetaData.ActiveSession;
+    delete value.MetaData.ForceLoadSession;
+  }
+  if (dryRun) return { key, result: `would write (${cur ? 'replace' : 'create'})` };
+  await rbx.putEntry(dst, toStore, key, {
+    value, users: row.users || cur?.users, attributes: row.attributes ?? cur?.attributes, etag: cur?.etag,
+  });
+  const after = await rbx.getEntry(dst, toStore, key);
+  const want = isProfile(backup) ? backup.Data : backup;
+  const got = isProfile(after?.value) ? after.value.Data : after?.value;
+  const ok = canonical(want) === canonical(got);
+  return { key, result: ok ? 'restored and verified' : 'WRITTEN BUT DOES NOT MATCH', ok };
+}
+
+async function cmdRestore(args) {
+  const src = universeArg(args.universe);
+  const dst = restoreTarget(args, src);
+  const ds = args.store || 'PlayerData';
+  const toStore = args['to-store'] || ds;
+  if (args.user === undefined || args.user === true) throw new Error('--user <userId> is required');
+  const uid = Number(args.user);
+  const at = args.at ? new Date(args.at).toISOString() : new Date().toISOString();
+  const db = makeSupa();
+  const q = `/save_backups?select=*&universe_id=eq.${src}&datastore=eq.${encodeURIComponent(ds)}&user_id=eq.${uid}` +
+    `&captured_at=lte.${encodeURIComponent(at)}&run_id=not.like.pre-restore*&order=captured_at.desc&limit=1`;
+  const { data } = await db.call('GET', q);
+  if (!data.length) throw new Error(`No backup of user ${uid} in ${ds} (universe ${src}) at or before ${at}`);
+  const row = data[0];
+  log(`backup found: ${row.entry_key}, captured ${row.captured_at}, revision ${row.revision_id}`);
+  const rbx = makeRoblox(need('ROBLOX_RESTORE_KEY'));
+  const r = await restoreOne(rbx, db, row, { dst, toStore, force: !!args.force, dryRun: !!args['dry-run'] });
+  log(`${r.key} -> universe ${dst} / ${toStore}: ${r.result}`);
+  if (r.ok === false || r.result.startsWith('skipped')) process.exitCode = 1;
+}
+
+async function cmdRestoreAll(args) {
+  const src = universeArg(args.universe);
+  const dst = restoreTarget(args, src);
+  if (String(args.confirm) !== String(dst)) {
+    throw new Error(`restore-all overwrites every save in universe ${dst}. Repeat its id: --confirm ${dst}`);
+  }
+  const at = args.at ? new Date(args.at).toISOString() : new Date().toISOString();
+  const stores = args.store ? String(args.store).split(',') : CONFIG.dataStores;
+  const db = makeSupa();
+  const rbx = makeRoblox(need('ROBLOX_RESTORE_KEY'));
+  const forgotten = await db.forgottenHashes();
+  let total = 0, good = 0, skipped = 0, bad = 0;
+  for (const ds of stores) {
+    const toStore = args['to-store'] ? (stores.length === 1 ? args['to-store'] : `${ds}${args['to-store']}`) : ds;
+    const rows = await db.selectAll(
+      `/rpc/backups_as_of?p_universe=${src}&p_datastore=${encodeURIComponent(ds)}&p_at=${encodeURIComponent(at)}&order=entry_key`, 100);
+    if (!rows.length) continue;
+    log(`${ds}: ${rows.length} saves -> universe ${dst} / ${toStore}`);
+    await pool(rows, 3, async (row) => {
+      if (row.user_id && forgotten.has(hashUser(row.user_id))) { skipped++; return; }
+      total++;
+      try {
+        const r = await restoreOne(rbx, db, row, { dst, toStore, force: !!args.force, dryRun: !!args['dry-run'] });
+        if (r.ok) good++; else if (r.result.startsWith('skipped')) { skipped++; console.log(`  ${r.key}: ${r.result}`); }
+        else if (r.ok === false) { bad++; console.error(`  ! ${r.key}: ${r.result}`); }
+      } catch (err) { bad++; console.error(`  ! ${row.entry_key}: ${err.message}`); }
+    });
+  }
+  log(`restore-all: ${total} saves, ${good} restored and verified, ${skipped} skipped, ${bad} failed`);
+  if (bad) process.exitCode = 1;
+}
+
+// ---------- forget (right to erasure) ----------
+async function cmdForget(args) {
+  if (args.user === undefined || args.user === true) throw new Error('--user <userId> is required');
+  const uid = Number(args.user);
+  if (!Number.isInteger(uid) || uid <= 0) throw new Error('bad --user');
+  const db = makeSupa();
+  await db.call('POST', '/forgotten_users?on_conflict=user_hash', {
+    body: { user_hash: hashUser(uid) }, prefer: 'resolution=ignore-duplicates,return=minimal',
+  });
+  const a = await db.call('DELETE', `/save_backups?user_id=eq.${uid}`, { prefer: 'return=minimal,count=exact' });
+  const b = await db.call('DELETE', `/save_backups?user_id=is.null&entry_key=like.*${uid}*`, { prefer: 'return=minimal,count=exact' });
+  const n = (h) => Number(h.get('content-range')?.split('/')[1] || 0);
+  let files = 0;
+  const root = join(HERE, CONFIG.localCopyDir || 'local-copy');
+  const walk = (d) => { if (!existsSync(d)) return; for (const f of readdirSync(d, { withFileTypes: true })) {
+    const p = join(d, f.name);
+    if (f.isDirectory()) walk(p); else if (decodeURIComponent(f.name).includes(String(uid))) { rmSync(p); files++; }
+  } };
+  walk(root);
+  log(`forget ${uid}: ${n(a.headers) + n(b.headers)} backup rows and ${files} local files deleted; future exports skip them.`);
+  log('Also delete their save in the game\'s data stores (Roblox requires both).');
+}
+
+// ---------- main ----------
+const HELP = `Ascendia save backup
+  node backup.mjs export   --universe testing|live|<id> [--store A,B]
+  node backup.mjs prune
+  node backup.mjs status
+  node backup.mjs pull     [--universe <id>]                 newest save of everyone -> local-copy/
+  node backup.mjs restore  --universe <src> --user <userId> [--store PlayerData] [--at 2026-12-10T12:00:00Z]
+                           [--to-universe <dst>] [--to-store <name>] [--dry-run] [--force]
+  node backup.mjs restore-all --universe <src> --to-universe <dst> --confirm <dst> [--store A,B] [--at ...]
+                           [--to-store <suffix>] [--dry-run] [--force]
+  node backup.mjs forget   --user <userId>
+Writes to the live universe also need --allow-live.`;
+
+const args = parseArgs(process.argv.slice(2));
+const cmds = { export: cmdExport, prune: cmdPrune, status: cmdStatus, pull: cmdPull, restore: cmdRestore,
+               'restore-all': cmdRestoreAll, forget: cmdForget };
+const cmd = cmds[args._[0]];
+if (!cmd) { console.log(HELP); process.exit(args._[0] && args._[0] !== 'help' ? 1 : 0); }
+cmd(args).catch((e) => { console.error('ERROR:', e.message); process.exit(1); });

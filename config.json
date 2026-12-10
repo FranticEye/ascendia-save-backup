@@ -1,0 +1,24 @@
+{
+  "universes": {
+    "testing": 10779725210,
+    "live": 10766075166
+  },
+  "dataStores": [
+    "PlayerData",
+    "Guilds_v1",
+    "GuildMembers_v1",
+    "GuildNames_v1",
+    "GuildRewards_v1",
+    "GuildRequests_v1",
+    "GuildAudit_v1",
+    "MarketListings_v1",
+    "Mailbox_v1",
+    "MailBroadcast_v1",
+    "TradeLog",
+    "AdminGrants_v1"
+  ],
+  "skipKeyPatterns": ["_Studio", "_QA"],
+  "readsPerMinute": 150,
+  "writesPerMinute": 60,
+  "localCopyDir": "local-copy"
+}
