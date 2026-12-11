@@ -2,7 +2,10 @@ name: Ascendia save backup
 
 on:
   schedule:
-    - cron: "17 */4 * * *"   # every 4 hours, at :17 past (UTC)
+    # GitHub often delays or drops scheduled runs (on 2026-12-10 three 4-hourly slots in a row never ran).
+    # So it is asked every hour, and the gate below skips the run unless the last good backup is 3.5 h old:
+    # a backup about every 4 hours even when some triggers are lost. A skipped trigger costs ~1 minute.
+    - cron: "17 * * * *"
   workflow_dispatch:         # "Run workflow" button: a backup now, or erase one player
     inputs:
       forget_user:
@@ -27,8 +30,23 @@ jobs:
       SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
       SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
     steps:
+      - name: Gate (scheduled runs only run when the last good backup is 3.5 h old)
+        id: gate
+        run: |
+          if [ "${{ github.event_name }}" != "schedule" ]; then echo "go=1" >> "$GITHUB_OUTPUT"; exit 0; fi
+          base="${SUPABASE_URL%/}"; base="${base%/rest/v1}"
+          last=$(curl -fsS -H "apikey: $SUPABASE_SECRET_KEY" \
+            "$base/rest/v1/backup_runs?select=started_at&status=in.(ok,partial)&order=started_at.desc&limit=1" \
+            | jq -r '.[0].started_at // empty') || last=""
+          if [ -z "$last" ]; then echo "go=1" >> "$GITHUB_OUTPUT"; exit 0; fi
+          age=$(( $(date +%s) - $(date -d "$last" +%s) ))
+          echo "last good backup started $last, $((age / 60)) min ago"
+          if [ "$age" -ge 12600 ]; then echo "go=1" >> "$GITHUB_OUTPUT"; else echo "go=0" >> "$GITHUB_OUTPUT"; echo "recent enough: skipping"; fi
+
       - uses: actions/checkout@v4
+        if: steps.gate.outputs.go == '1'
       - uses: actions/setup-node@v4
+        if: steps.gate.outputs.go == '1'
         with:
           node-version: "22"
 
@@ -49,7 +67,7 @@ jobs:
           node backup.mjs export --universe "$FIRST_COPY" --full --resume
 
       - name: Export saves
-        if: ${{ github.event_name != 'workflow_dispatch' || (inputs.forget_user == '' && inputs.first_copy == '') }}
+        if: ${{ steps.gate.outputs.go == '1' && (github.event_name != 'workflow_dispatch' || (inputs.forget_user == '' && inputs.first_copy == '')) }}
         env:
           UNIVERSES: ${{ vars.BACKUP_UNIVERSES }}
         run: |

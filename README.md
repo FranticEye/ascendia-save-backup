@@ -6,7 +6,7 @@ one player, or everyone into a new game.
 
 - **Where the copies live:** Supabase project "Ascendia Online" (`lifgctuswbnxdutwgldz`), table `save_backups`.
   Each row is one save at one revision, gzipped. A save is only stored again when it changed.
-- **Who runs it:** GitHub Actions, `.github/workflows/backup.yml`, every 4 hours at :17 past (UTC), even with the PC off.
+- **Who runs it:** GitHub Actions, `.github/workflows/backup.yml`, about every 4 hours, even with the PC off. It is triggered hourly and skips until the last good backup is 3.5 h old, because GitHub often delays or drops scheduled runs.
   GitHub emails the account owner if a run fails.
 - **What it reads:** the data stores listed in `config.json`, via the Roblox Open Cloud API.
   It never touches the game code. Reads are capped at 150 per minute, because Open Cloud shares the game's data store budget.
