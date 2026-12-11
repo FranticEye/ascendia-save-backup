@@ -24,7 +24,7 @@ concurrency:
 jobs:
   backup:
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ inputs.first_copy != '' && 240 || 30 }}
+    timeout-minutes: ${{ inputs.first_copy != '' && 240 || 100 }}
     env:
       ROBLOX_BACKUP_KEY: ${{ secrets.ROBLOX_BACKUP_KEY }}
       SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
