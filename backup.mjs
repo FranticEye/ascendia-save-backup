@@ -333,7 +333,7 @@ async function cmdExport(args) {
         if (buf.length >= 25) await flush();
       } catch (err) {
         errs++;
-        console.error(`  ! ${ds}/${key}: ${err.message}`);
+        console.error(`  ! ${ds}/${process.env.CI ? String(key).replace(/\d{4,}/g, '<id>') : key}: ${err.message}`);
       }
     });
     await flush();
@@ -532,7 +532,7 @@ async function forgetUser(db, uid) {
     if (f.isDirectory()) walk(p); else if (idInKey(uid).test(decodeURIComponent(f.name))) { rmSync(p); files++; }
   } };
   walk(root);
-  log(`forget ${uid}: ${n(a.headers) + n(b.headers)} backup rows and ${files} local files deleted; future exports skip them.`);
+  log(`forget ${process.env.CI ? 'player' : uid}: ${n(a.headers) + n(b.headers)} backup rows and ${files} local files deleted; future exports skip them.`);
 }
 
 // ---------- main ----------

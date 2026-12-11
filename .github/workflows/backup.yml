@@ -55,6 +55,7 @@ jobs:
         env:
           FORGET_USER: ${{ inputs.forget_user }}
         run: |
+          echo "::add-mask::$FORGET_USER"
           if ! [[ "$FORGET_USER" =~ ^[0-9]{1,20}$ ]]; then echo "forget_user must be a numeric Roblox user id"; exit 1; fi
           node backup.mjs forget --user "$FORGET_USER"
 
