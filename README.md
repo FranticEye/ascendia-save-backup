@@ -21,7 +21,7 @@ one player, or everyone into a new game.
   a list of every key to catch new ones. That keeps a live run to a few minutes, well inside GitHub's free 2,000 min/month.
 - **First copy:** a universe's first copy reads everything (live: ~24k entries, ~2.5 h). Start it from GitHub:
   Actions > Ascendia save backup > Run workflow, `first_copy` = `live`. It resumes where an earlier attempt stopped.
-- **Thinning:** every copy is kept for 7 days, then one per day for 30 days. The newest copy of every save is always kept.
+- **Thinning (`prune.sql`, size-aware for the free 500 MB plan):** under 300 MB every copy is kept 7 days, then one a day to 30 days; at 300-400 MB, 3 days then daily to 14; over 400 MB, 1 day then daily to 7. The newest copy of every save is always kept. If it still nears 500 MB, upgrade Supabase or cut history further.
 - **Cost:** $0. A save is about 31 KB as JSON and about 5 KB gzipped. Supabase's free tier gives 500 MB.
   A free project pauses after 7 days with no activity; the 4-hourly runs prevent that.
 
