@@ -6,7 +6,12 @@ one player, or everyone into a new game.
 
 - **Where the copies live:** Supabase project "Ascendia Online" (`lifgctuswbnxdutwgldz`), table `save_backups`.
   Each row is one save at one revision, gzipped. A save is only stored again when it changed.
-- **Who runs it:** GitHub Actions, `.github/workflows/backup.yml`, about every 4 hours, even with the PC off. It is triggered hourly and skips until the last good backup is 3.5 h old, because GitHub often delays or drops scheduled runs.
+- **Who runs it:** GitHub Actions, `.github/workflows/backup.yml`, on GitHub's servers, even with the PC off.
+  **The timer is in Supabase** (`timer.sql`): pg_cron starts the workflow every 4 hours (:17 past, UTC), and a watchdog
+  starts one at :47 if the last good backup is over 5 hours old. GitHub's own schedule skipped most runs, so it is only a
+  third fallback. The timer uses a fine-grained GitHub token (this repo only, Actions read+write) kept in Supabase Vault as
+  `github_dispatch_token`. **When GitHub emails that the token expires:** make a new one the same way, put it in `.env` as
+  `GITHUB_DISPATCH_TOKEN`, run `npm i pg` here once, then `node setup-timer.cjs --test` (it should say "GitHub answered 204").
   GitHub emails the account owner if a run fails.
 - **What it reads:** the data stores listed in `config.json`, via the Roblox Open Cloud API.
   It never touches the game code. Reads are capped at 150 per minute, because Open Cloud shares the game's data store budget.
