@@ -55,8 +55,8 @@ class Limiter {
 }
 
 // ---------- Roblox Open Cloud (data stores v2) ----------
-function makeRoblox(apiKey) {
-  const reads = new Limiter(CONFIG.readsPerMinute || 150);
+function makeRoblox(apiKey, { readsPerMinute } = {}) {
+  const reads = new Limiter(readsPerMinute || CONFIG.readsPerMinute || 150);
   const writes = new Limiter(CONFIG.writesPerMinute || 60);
   const lists = new Limiter(CONFIG.listsPerMinute || 200);
   const base = 'https://apis.roblox.com/cloud/v2';
@@ -207,6 +207,16 @@ function canonical(v) {
   return JSON.stringify(v);
 }
 
+// Players online in the universe right now (public games API). 0 if it can't be read: the backup then
+// runs at its base rate, which is always inside Roblox's budget.
+async function playersOnline(u) {
+  try {
+    const res = await fetch(`https://games.roblox.com/v1/games?universeIds=${u}`, { signal: AbortSignal.timeout(10000) });
+    const n = Number((await res.json())?.data?.[0]?.playing);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  } catch { return 0; }
+}
+
 async function pool(items, n, fn) {
   let i = 0;
   const workers = Array.from({ length: Math.min(n, items.length) }, async () => {
@@ -249,7 +259,15 @@ async function readChangeMarks(rbx, u, sinceMs) {
 
 async function cmdExport(args) {
   const u = universeArg(args.universe);
-  const rbx = makeRoblox(need('ROBLOX_BACKUP_KEY'));
+  const startedMs = Date.now();
+  // Roblox's read budget is shared by the whole game: 300 + 40 per player online, per minute.
+  // Take a small share of it (base 150 + 5 per player, capped) so the backup keeps up at any size
+  // while the game's own saves keep over 90% of the budget.
+  const ccu = await playersOnline(u);
+  const readRate = Math.min(CONFIG.readsPerMinuteMax || 1500,
+    (CONFIG.readsPerMinute || 150) + (CONFIG.readsPerPlayer ?? 5) * ccu);
+  const rbx = makeRoblox(need('ROBLOX_BACKUP_KEY'), { readsPerMinute: readRate });
+  const deadline = startedMs + (CONFIG.timeBudgetMinutes || 80) * 60e3;
   const db = makeSupa();
   const stores = args.store ? String(args.store).split(',') : CONFIG.dataStores;
   const skip = (CONFIG.skipKeyPatterns || []).map((p) => new RegExp(p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
@@ -279,9 +297,9 @@ async function cmdExport(args) {
   const how = full ? 'full read'
     : `changes since ${new Date(since).toISOString()} (${marks.buckets} mark buckets over ${marks.hours} h), ` +
       `sweep slice ${slot}/${nSlices}${listDue ? ', daily new-key list' : ''}`;
-  log(`export ${runId}: ${stores.length} data stores, ${how}`);
+  log(`export ${runId}: ${stores.length} data stores, ${how}; ${ccu} players online, ${Math.round(readRate)} reads/min`);
 
-  const t = { stores: 0, seen: 0, fresh: 0, errors: 0, missing: [], reads: 0 };
+  const t = { stores: 0, seen: 0, fresh: 0, errors: 0, missing: [], reads: 0, cut: 0 };
   for (const ds of stores) {
     const mode = full ? 'full' : (CONFIG.storeModes?.[ds] || 'full');
     const known = await db.latestRevisions(u, ds);
@@ -311,7 +329,10 @@ async function cmdExport(args) {
     let buf = [];
     let fresh = 0, errs = 0;
     const flush = async () => { const b = buf; buf = []; await db.insertBackups(b); };
-    await pool(wanted, 4, async (key) => {
+    await pool(wanted, CONFIG.readWorkers || 12, async (key) => {
+      // Out of time: stop cleanly instead of being killed. The run is then 'interrupted', so the next run
+      // starts from the same point and nothing marked is skipped.
+      if (Date.now() > deadline) { t.cut++; return; }
       try {
         t.reads++;
         const e = await rbx.getEntry(u, ds, key);
@@ -341,8 +362,9 @@ async function cmdExport(args) {
     log(`  ${ds} [${mode}]: ${detail}, ${keys.length - wanted.length} Studio/QA skipped, ${fresh} new or changed, ${errs} errors`);
   }
 
-  const status = t.errors === 0 ? 'ok' : t.seen > 0 ? 'partial' : 'failed';
+  const status = t.cut ? 'interrupted' : t.errors === 0 ? 'ok' : t.seen > 0 ? 'partial' : 'failed';
   const bits = [full ? 'full' : 'changes'];
+  if (t.cut) bits.push(`out of time, ${t.cut} reads left for the next run`);
   if (t.missing.length) bits.push(`not found: ${t.missing.join(', ')}`);
   if (marks?.eraseIds.length) bits.push(`erase requests: ${marks.eraseIds.length}`);
   const note = bits.join('; ');
