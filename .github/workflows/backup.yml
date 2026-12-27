@@ -33,6 +33,8 @@ jobs:
       - name: Gate (scheduled runs only run when the last good backup is 3.5 h old)
         id: gate
         run: |
+          # PAUSED 2026-12-27 while the tool is rebuilt: only a run with an input does anything.
+          if [ "${{ inputs.forget_user }}${{ inputs.first_copy }}" = "" ]; then echo "go=0" >> "$GITHUB_OUTPUT"; echo "paused"; exit 0; fi
           if [ "${{ github.event_name }}" != "schedule" ]; then echo "go=1" >> "$GITHUB_OUTPUT"; exit 0; fi
           base="${SUPABASE_URL%/}"; base="${base%/rest/v1}"
           last=$(curl -fsS -H "apikey: $SUPABASE_SECRET_KEY" \
@@ -76,5 +78,4 @@ jobs:
           for u in ${UNIVERSES:-testing}; do
             node backup.mjs export --universe "$u" || status=1
           done
-          node backup.mjs prune || status=1
           exit $status
