@@ -3,20 +3,21 @@
 // Node 20.12+ (uses fetch, zlib, process.loadEnvFile). No npm packages.
 // Usage: see README.md, or `node backup.mjs help`.
 
-import { gzipSync, gunzipSync } from 'node:zlib';
-import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, writeFileSync, readdirSync, rmSync, readFileSync } from 'node:fs';
+import { gzipSync } from 'node:zlib';
+import { existsSync, mkdirSync, writeFileSync, readdirSync, rmSync, readFileSync, createWriteStream } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { log, hashUser, isProfile, canonical, pool, idInKey, maskKey, maskText, gb } from './lib/util.mjs';
+import { makeRoblox, playersOnline } from './lib/roblox.mjs';
+import { makeSupabase } from './lib/supabase.mjs';
+import { exportUniverse, prune, forget, copiesAt, copyOfUser, loadCopies, guardLevel, Writer } from './lib/engine.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ENV_FILE = join(HERE, '.env');
 if (existsSync(ENV_FILE)) process.loadEnvFile(ENV_FILE);
 const CONFIG = JSON.parse(readFileSync(join(HERE, 'config.json'), 'utf8'));
 const LIVE_UNIVERSE = Number(CONFIG.universes.live);
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
+const LOCAL = join(HERE, CONFIG.localCopyDir || 'local-copy');
 
 // ---------- args ----------
 function parseArgs(argv) {
@@ -42,380 +43,102 @@ function need(name) {
   if (!v || !v.trim()) throw new Error(`${name} is not set (fill it in .env, or as a GitHub secret)`);
   return v.trim();
 }
+const makeDb = () => makeSupabase(need('SUPABASE_URL'), need('SUPABASE_SECRET_KEY'));
+const minutes = (v, dflt) => (Number(v) > 0 ? Number(v) : dflt) * 60e3;
 
-// ---------- rate limiter ----------
-class Limiter {
-  constructor(perMinute) { this.gap = 60000 / perMinute; this.next = 0; }
-  async wait() {
-    const now = Date.now();
-    const t = Math.max(now, this.next);
-    this.next = t + this.gap;
-    if (t > now) await sleep(t - now);
-  }
-}
-
-// ---------- Roblox Open Cloud (data stores v2) ----------
-function makeRoblox(apiKey, { readsPerMinute } = {}) {
-  const reads = new Limiter(readsPerMinute || CONFIG.readsPerMinute || 150);
-  const writes = new Limiter(CONFIG.writesPerMinute || 60);
-  const lists = new Limiter(CONFIG.listsPerMinute || 200);
-  const base = 'https://apis.roblox.com/cloud/v2';
-  const enc = encodeURIComponent;
-  const storePath = (u, ds, scope) =>
-    `/universes/${u}/data-stores/${enc(ds)}` + (scope && scope !== 'global' ? `/scopes/${enc(scope)}` : '');
-  const entryId = (key) => enc(key) + (key.includes('@') ? '@latest' : '');
-
-  async function call(method, path, { body, limiter, allow404 = false } = {}) {
-    let lastErr;
-    for (let attempt = 0; attempt < 7; attempt++) {
-      await limiter.wait();
-      let res;
-      try {
-        res = await fetch(base + path, {
-          method,
-          headers: { 'x-api-key': apiKey, ...(body ? { 'content-type': 'application/json' } : {}) },
-          body: body ? JSON.stringify(body) : undefined,
-        });
-      } catch (e) { lastErr = e; await sleep(2000 * 2 ** attempt); continue; }
-      if (res.status === 429 || res.status >= 500) {
-        const ra = Number(res.headers.get('retry-after')) || 0;
-        lastErr = new Error(`Roblox ${method} -> ${res.status}`);
-        await sleep(Math.max(ra * 1000, 2000 * 2 ** attempt));
-        continue;
-      }
-      const text = await res.text();
-      if (res.status === 404 && allow404) return null;
-      if (!res.ok) {
-        const err = new Error(`Roblox ${method} ${decodeURIComponent(path)} -> ${res.status}: ${text.slice(0, 300)}`);
-        err.status = res.status;
-        throw err;
-      }
-      return text ? JSON.parse(text) : null;
-    }
-    throw lastErr || new Error('Roblox request failed');
-  }
-
-  return {
-    async listKeys(u, ds, scope = 'global') {
-      const keys = [];
-      let token = '';
-      do {
-        const q = `?maxPageSize=256${token ? `&pageToken=${enc(token)}` : ''}`;
-        const r = await call('GET', `${storePath(u, ds, scope)}/entries${q}`, { limiter: lists, allow404: true });
-        if (!r) return null; // store doesn't exist
-        // The unscoped list returns ids as "<scope>/<key>" (e.g. "global/Player_$1"): keep the key.
-        for (const e of r.dataStoreEntries || []) {
-          const id = String(e.id);
-          const slash = id.indexOf('/');
-          keys.push(scope === 'global' && slash >= 0 && id.slice(0, slash) === 'global' ? id.slice(slash + 1) : id);
-        }
-        token = r.nextPageToken || '';
-      } while (token);
-      return keys;
-    },
-    getEntry(u, ds, key, scope = 'global') {
-      return call('GET', `${storePath(u, ds, scope)}/entries/${entryId(key)}`, { limiter: reads, allow404: true });
-    },
-    putEntry(u, ds, key, { value, users, attributes, etag }, scope = 'global') {
-      const body = { value };
-      if (users && users.length) body.users = users;
-      if (attributes && Object.keys(attributes).length) body.attributes = attributes;
-      // A missing entry is created (objects:create); an existing one is replaced only if its etag still
-      // matches (objects:update), so a save written in between is never overwritten.
-      if (!etag) return call('POST', `${storePath(u, ds, scope)}/entries?id=${enc(key)}`, { body, limiter: writes });
-      body.etag = etag;
-      return call('PATCH', `${storePath(u, ds, scope)}/entries/${entryId(key)}`, { body, limiter: writes });
-    },
-  };
-}
-
-// ---------- Supabase (PostgREST) ----------
-function makeSupa() {
-  const url = need('SUPABASE_URL').replace(/\/+$/, '').replace(/\/rest\/v1$/, '') + '/rest/v1';
-  const key = need('SUPABASE_SECRET_KEY');
-  const auth = key.startsWith('sb_') ? { apikey: key } : { apikey: key, authorization: `Bearer ${key}` };
-
-  async function call(method, path, { body, prefer, headers = {} } = {}) {
-    for (let attempt = 0; attempt < 5; attempt++) {
-      let res;
-      try {
-        res = await fetch(url + path, {
-          method,
-          headers: { ...auth, 'content-type': 'application/json', ...(prefer ? { prefer } : {}), ...headers },
-          body: body === undefined ? undefined : JSON.stringify(body),
-        });
-      } catch (e) { if (attempt === 4) throw e; await sleep(1500 * 2 ** attempt); continue; }
-      if (res.status >= 500 || res.status === 429) { await sleep(1500 * 2 ** attempt); continue; }
-      const text = await res.text();
-      if (!res.ok) throw new Error(`Supabase ${method} ${path.split('?')[0]} -> ${res.status}: ${text.slice(0, 300)}`);
-      return { data: text ? JSON.parse(text) : null, headers: res.headers };
-    }
-    throw new Error(`Supabase ${method} ${path.split('?')[0]} kept failing`);
-  }
-
-  async function selectAll(path, pageSize = 500) {
-    const rows = [];
-    for (let offset = 0; ; offset += pageSize) {
-      const sep = path.includes('?') ? '&' : '?';
-      const { data } = await call('GET', `${path}${sep}limit=${pageSize}&offset=${offset}`);
-      rows.push(...data);
-      if (data.length < pageSize) return rows;
-    }
-  }
-
-  return {
-    call,
-    selectAll,
-    async insertBackups(rows) {
-      if (!rows.length) return;
-      await call('POST', '/save_backups?on_conflict=universe_id,datastore,scope,entry_key,revision_id', {
-        body: rows, prefer: 'resolution=ignore-duplicates,return=minimal',
-      });
-    },
-    async latestRevisions(u, ds) {
-      const rows = await selectAll(
-        `/latest_revisions?select=entry_key,revision_id&universe_id=eq.${u}&datastore=eq.${encodeURIComponent(ds)}&scope=eq.global&order=entry_key`);
-      return new Map(rows.map((r) => [r.entry_key, r.revision_id]));
-    },
-    async forgottenHashes() {
-      const rows = await selectAll('/forgotten_users?select=user_hash&order=user_hash');
-      return new Set(rows.map((r) => r.user_hash));
-    },
-  };
-}
-
-// ---------- helpers ----------
-const hashUser = (id) => createHash('sha256').update(`ascendia-user:${id}`).digest('hex');
-const packValue = (v) => gzipSync(Buffer.from(JSON.stringify(v), 'utf8')).toString('base64');
-const unpackValue = (b64) => JSON.parse(gunzipSync(Buffer.from(b64, 'base64')).toString('utf8'));
-const isProfile = (v) => v && typeof v === 'object' && 'Data' in v && 'MetaData' in v;
-
-function userIdOf(key, entry) {
-  for (const u of entry?.users || []) {
-    const m = String(u).match(/(\d+)\s*$/);
-    if (m) return Number(m[1]);
-  }
-  const m = key.match(/^Player_\$?(\d+)/);
-  return m ? Number(m[1]) : null;
-}
-
-function canonical(v) {
-  if (Array.isArray(v)) return '[' + v.map(canonical).join(',') + ']';
-  if (v && typeof v === 'object') {
-    return '{' + Object.keys(v).sort().map((k) => JSON.stringify(k) + ':' + canonical(v[k])).join(',') + '}';
-  }
-  return JSON.stringify(v);
-}
-
-// Players online in the universe right now (public games API). 0 if it can't be read: the backup then
-// runs at its base rate, which is always inside Roblox's budget.
-async function playersOnline(u) {
-  try {
-    const res = await fetch(`https://games.roblox.com/v1/games?universeIds=${u}`, { signal: AbortSignal.timeout(10000) });
-    const n = Number((await res.json())?.data?.[0]?.playing);
-    return Number.isFinite(n) && n > 0 ? n : 0;
-  } catch { return 0; }
-}
-
-async function pool(items, n, fn) {
-  let i = 0;
-  const workers = Array.from({ length: Math.min(n, items.length) }, async () => {
-    while (i < items.length) { const idx = i++; await fn(items[idx], idx); }
-  });
-  await Promise.all(workers);
+// Roblox's read budget is shared by the whole game: 300 + 40 per player online, per minute.
+// Take a small share of it so the backup keeps up at any size and the game's own saves are never squeezed.
+function readRate(ccu) {
+  return Math.max(CONFIG.readsPerMinute, Math.min(CONFIG.readsPerMinuteMax, Math.round((300 + 40 * ccu) * CONFIG.readShare)));
 }
 
 // ---------- export ----------
-// Two ways a store is read:
-//  full   - list every key and read every entry (small stores, first copies, --full).
-//  marked - read only what the game marked as changed since the last run (BackupChanges_v1, written by the
-//           game's BackupMarks module), plus a rotating slice of known keys (every key re-checked every
-//           sweepSlices runs), plus, once a day, any listed key that has never been backed up.
-const sliceOf = (key, n) => createHash('md5').update(key).digest().readUInt32BE(0) % n;
-
-async function readChangeMarks(rbx, u, sinceMs) {
-  const ct = CONFIG.changeTracking;
-  const nowH = Math.floor(Date.now() / 3600e3);
-  const fromH = Math.max(Math.floor(sinceMs / 3600e3) - 1, nowH - ct.ringHours + 1);
-  const byStore = new Map();
-  let buckets = 0;
-  for (let h = fromH; h <= nowH; h++) {
-    for (let sh = 0; sh < ct.shards; sh++) {
-      const e = await rbx.getEntry(u, ct.store, `h${h % ct.ringHours}_${sh}`);
-      if (!e || !e.value || e.value.h !== h) continue;
-      buckets++;
-      for (const mark of e.value.k || []) {
-        for (const [ds, prefix] of CONFIG.markCodes[String(mark)[0]] || []) {
-          if (!byStore.has(ds)) byStore.set(ds, new Set());
-          byStore.get(ds).add(prefix + String(mark).slice(1));
-        }
-      }
-    }
-  }
-  const erase = await rbx.getEntry(u, ct.store, ct.eraseKey);
-  const eraseIds = (erase?.value?.list || []).map((r) => Number(r.u)).filter((n) => Number.isInteger(n) && n > 0);
-  return { byStore, buckets, hours: nowH - fromH + 1, eraseIds };
-}
-
 async function cmdExport(args) {
   const u = universeArg(args.universe);
-  const startedMs = Date.now();
-  // Roblox's read budget is shared by the whole game: 300 + 40 per player online, per minute.
-  // Take a small share of it (base 150 + 5 per player, capped) so the backup keeps up at any size
-  // while the game's own saves keep over 90% of the budget.
   const ccu = await playersOnline(u);
-  const readRate = Math.min(CONFIG.readsPerMinuteMax || 1500,
-    (CONFIG.readsPerMinute || 150) + (CONFIG.readsPerPlayer ?? 5) * ccu);
-  const rbx = makeRoblox(need('ROBLOX_BACKUP_KEY'), { readsPerMinute: readRate });
-  const deadline = startedMs + (CONFIG.timeBudgetMinutes || 80) * 60e3;
-  const db = makeSupa();
-  const stores = args.store ? String(args.store).split(',') : CONFIG.dataStores;
-  const skip = (CONFIG.skipKeyPatterns || []).map((p) => new RegExp(p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
-  const runId = `${new Date().toISOString().replace(/\.\d+Z$/, 'Z')}-${u}`;
-  const forgotten = await db.forgottenHashes();
-
-  const { data: prev } = await db.call('GET',
-    `/backup_runs?select=started_at&universe_id=eq.${u}&status=in.(ok,partial)&order=started_at.desc&limit=1`);
-  const since = prev[0] ? Date.parse(prev[0].started_at) : null;
-  const full = !!args.full || !since || !CONFIG.changeTracking;
-  // A first copy that has not finished yet (no ok run) carries on where the last attempt stopped.
-  const resume = !!args.resume || (!args.full && !since);
-  const nSlices = CONFIG.sweepSlices || 84;
-  const slot = Math.floor(Date.now() / (4 * 3600e3)) % nSlices;
-  const listDue = !!args.list || new Date().getUTCHours() < 4;
-
-  await db.call('POST', '/backup_runs', { body: { run_id: runId, universe_id: u }, prefer: 'return=minimal' });
-  let marks = null;
-  if (!full) {
-    marks = await readChangeMarks(rbx, u, since);
-    for (const id of marks.eraseIds) {
-      if (forgotten.has(hashUser(id))) continue;
-      await forgetUser(db, id);
-      forgotten.add(hashUser(id));
-    }
-  }
-  const how = full ? 'full read'
-    : `changes since ${new Date(since).toISOString()} (${marks.buckets} mark buckets over ${marks.hours} h), ` +
-      `sweep slice ${slot}/${nSlices}${listDue ? ', daily new-key list' : ''}`;
-  log(`export ${runId}: ${stores.length} data stores, ${how}; ${ccu} players online, ${Math.round(readRate)} reads/min`);
-
-  const t = { stores: 0, seen: 0, fresh: 0, errors: 0, missing: [], reads: 0, cut: 0 };
-  for (const ds of stores) {
-    const mode = full ? 'full' : (CONFIG.storeModes?.[ds] || 'full');
-    const known = await db.latestRevisions(u, ds);
-    let keys;
-    let detail;
-    if (mode === 'full') {
-      const listed = await rbx.listKeys(u, ds);
-      if (listed === null) { t.missing.push(ds); continue; }
-      // --resume: a full copy that was interrupted skips the entries it already copied.
-      keys = resume ? listed.filter((k) => !known.has(k)) : listed;
-      detail = resume ? `${listed.length} keys, ${listed.length - keys.length} already copied` : `${listed.length} keys`;
-    } else {
-      const marked = marks.byStore.get(ds) || new Set();
-      const want = new Set(marked);
-      let sliced = 0, unseen = 0;
-      for (const k of known.keys()) if (sliceOf(k, nSlices) === slot && !want.has(k)) { want.add(k); sliced++; }
-      if (listDue) {
-        const listed = await rbx.listKeys(u, ds);
-        if (listed === null && known.size === 0) { t.missing.push(ds); continue; }
-        for (const k of listed || []) if (!known.has(k) && !want.has(k)) { want.add(k); unseen++; }
-      }
-      keys = [...want];
-      detail = `${marked.size} marked + ${sliced} sweep${listDue ? ` + ${unseen} never backed up` : ''}`;
-    }
-    t.stores++;
-    const wanted = keys.filter((k) => !skip.some((re) => re.test(k)));
-    let buf = [];
-    let fresh = 0, errs = 0;
-    const flush = async () => { const b = buf; buf = []; await db.insertBackups(b); };
-    await pool(wanted, CONFIG.readWorkers || 12, async (key) => {
-      // Out of time: stop cleanly instead of being killed. The run is then 'interrupted', so the next run
-      // starts from the same point and nothing marked is skipped.
-      if (Date.now() > deadline) { t.cut++; return; }
-      try {
-        t.reads++;
-        const e = await rbx.getEntry(u, ds, key);
-        if (!e) { if (mode === 'full') throw new Error('listed but could not be read (404)'); return; } // marked, now gone
-        if (e.state === 'DELETED') return;
-        t.seen++;
-        const uid = userIdOf(key, e);
-        if (uid && forgotten.has(hashUser(uid))) return;
-        if (!uid && keyHasForgottenId(key, forgotten)) return;
-        if (known.get(key) === e.revisionId) return;
-        const json = JSON.stringify(e.value);
-        buf.push({
-          universe_id: u, datastore: ds, scope: 'global', entry_key: key, user_id: uid,
-          revision_id: e.revisionId, revision_time: e.revisionCreateTime || null, run_id: runId,
-          size_bytes: Buffer.byteLength(json), users: e.users || null, attributes: e.attributes ?? null,
-          data_gz: gzipSync(Buffer.from(json, 'utf8')).toString('base64'),
-        });
-        fresh++;
-        if (buf.length >= 25) await flush();
-      } catch (err) {
-        errs++;
-        console.error(`  ! ${ds}/${process.env.CI ? String(key).replace(/\d{4,}/g, '<id>') : key}: ${err.message}`);
-      }
-    });
-    await flush();
-    t.fresh += fresh; t.errors += errs;
-    log(`  ${ds} [${mode}]: ${detail}, ${keys.length - wanted.length} Studio/QA skipped, ${fresh} new or changed, ${errs} errors`);
-  }
-
-  const status = t.cut ? 'interrupted' : t.errors === 0 ? 'ok' : t.seen > 0 ? 'partial' : 'failed';
-  const bits = [full ? 'full' : 'changes'];
-  if (t.cut) bits.push(`out of time, ${t.cut} reads left for the next run`);
-  if (t.missing.length) bits.push(`not found: ${t.missing.join(', ')}`);
-  if (marks?.eraseIds.length) bits.push(`erase requests: ${marks.eraseIds.length}`);
-  const note = bits.join('; ');
-  await db.call('PATCH', `/backup_runs?run_id=eq.${encodeURIComponent(runId)}`, {
-    body: { finished_at: new Date().toISOString(), status, stores: t.stores, entries_seen: t.seen,
-            entries_new: t.fresh, errors: t.errors, note },
-    prefer: 'return=minimal',
+  const rate = Number(args.rate) > 0 ? Math.min(Number(args.rate), CONFIG.readsPerMinuteMax) : readRate(ccu);
+  log(`${ccu} players online, up to ${rate} reads/min (${(100 * rate / (300 + 40 * ccu)).toFixed(1)}% of the game's budget)`);
+  const r = await exportUniverse({
+    rbx: makeRoblox(need('ROBLOX_BACKUP_KEY'), CONFIG, { readsPerMinute: rate }), db: makeDb(), cfg: CONFIG, u,
+    full: !!args.full, stores: args.store ? String(args.store).split(',') : CONFIG.dataStores,
+    budgetMs: minutes(args.minutes, CONFIG.timeBudgetMinutes), firstCopyMs: minutes(args.minutes, CONFIG.firstCopyMinutes),
   });
-  log(`done: ${status}. ${t.reads} reads, ${t.seen} entries found, ${t.fresh} saved, ${t.errors} errors. ${note}`);
-  if (status !== 'ok') process.exitCode = 1;
+  // 'interrupted' = stopped at its time limit with its place saved; 'partial' = a few entries are retried next run.
+  // Both are normal. How old the last good run may get is watched separately (`check`).
+  if (r.status === 'failed') process.exitCode = 1;
+  else if (r.status !== 'ok' && process.env.CI) console.log(`::warning::backup of ${u} ended ${r.status}`);
 }
 
 // ---------- prune ----------
-async function cmdPrune() {
-  const db = makeSupa();
-  const { data } = await db.call('POST', '/rpc/prune_backups', { body: {} });
-  log(`prune: removed ${data} old copies`);
+async function cmdPrune(args) {
+  await prune({ db: makeDb(), cfg: CONFIG, budgetMs: minutes(args.minutes, 40), universe: args.universe ? universeArg(args.universe) : null });
 }
 
 // ---------- status ----------
 async function cmdStatus() {
-  const db = makeSupa();
-  const { data: runs } = await db.call('GET', '/backup_runs?select=*&order=started_at.desc&limit=10');
+  const db = makeDb();
   console.log('Last runs:');
-  for (const r of runs) {
-    console.log(`  ${r.run_id}  ${r.status.padEnd(7)} read ${r.entries_seen}, saved ${r.entries_new}, errors ${r.errors}${r.note ? '  (' + r.note + ')' : ''}`);
+  for (const r of await db.lastRuns(10)) {
+    const mins = r.finished_at ? `${Math.round((Date.parse(r.finished_at) - Date.parse(r.started_at)) / 60e3)} min` : '';
+    console.log(`  ${r.run_id}  ${r.status.padEnd(11)} ${mins.padStart(7)}  read ${r.entries_seen}, saved ${r.entries_new}, errors ${r.errors}${r.note ? '  (' + r.note + ')' : ''}`);
   }
-  const { headers } = await db.call('HEAD', '/save_backups?select=id', { prefer: 'count=exact' });
-  const { headers: h2 } = await db.call('HEAD', '/latest_backups?select=id', { prefer: 'count=exact' });
-  console.log(`Stored copies: ${headers.get('content-range')?.split('/')[1]}  (entries with a backup: ${h2.get('content-range')?.split('/')[1]})`);
+  const s = await db.usage(), g = guardLevel(CONFIG, s), sg = CONFIG.sizeGuard;
+  console.log(`Copies: ${s.copies} in ${s.bundles} bundles (${gb(s.bundle_bytes)})${s.copies ? `, ${Math.round(s.bundle_bytes / s.copies)} bytes each` : ''}; ${await db.oldCount()} more in the old table`);
+  console.log(`Storage: ${gb(s.storage_bytes)} (thins from ${sg.steps[1].storageGB} GB, stops at ${sg.stopStorageGB}, plan 100)`);
+  console.log(`Database: ${gb(s.db_bytes)} (thins from ${sg.steps[1].databaseGB} GB, stops at ${sg.stopDatabaseGB}, plan 8); index ${gb(s.index_bytes)}, old table ${gb(s.old_table_bytes)}${s.wal_bytes ? `, log ${gb(s.wal_bytes)}` : ''}`);
+  console.log(`Downloaded this month by the tool: ${gb(s.down_bytes_month)} (plan 250). Keeping all copies ${g.allDays} days, daily to ${g.dailyDays}.${g.stop ? '  *** FULL: exports refuse to add more ***' : ''}`);
+}
+
+// ---------- check: is the last good backup recent enough? ----------
+async function cmdCheck(args) {
+  const db = makeDb();
+  const hours = Number(args.hours) || CONFIG.alertHours || 12;
+  let bad = 0;
+  for (const name of String(args.universes || 'live').split(/[\s,]+/).filter(Boolean)) {
+    const last = await db.lastGood(universeArg(name));
+    const age = last ? (Date.now() - Date.parse(last)) / 3600e3 : Infinity;
+    if (age > hours) bad++;
+    console.log(`${age > hours ? 'LATE' : 'good'}: ${name}: last good backup ${last ? `started ${last.slice(0, 16)} UTC, ${age.toFixed(1)} h ago` : 'never'} (limit ${hours} h)`);
+  }
+  if (bad) process.exitCode = 1;
 }
 
 // ---------- local copy ----------
 async function cmdPull(args) {
-  const db = makeSupa();
-  const root = join(HERE, CONFIG.localCopyDir || 'local-copy');
-  const filter = args.universe ? `&universe_id=eq.${universeArg(args.universe)}` : '';
-  const rows = await db.selectAll(
-    `/latest_backups?select=universe_id,datastore,entry_key,user_id,revision_id,captured_at,data_gz${filter}&order=universe_id,datastore,entry_key`, 200);
-  const index = [];
-  for (const r of rows) {
-    const dir = join(root, String(r.universe_id), r.datastore);
+  const db = makeDb();
+  const universes = args.universe ? [universeArg(args.universe)] : Object.values(CONFIG.universes).map(Number);
+  const stores = args.store ? String(args.store).split(',') : CONFIG.dataStores;
+  const limit = Number(args.limit) > 0 ? Number(args.limit) : Infinity;
+  const at = new Date().toISOString();
+  mkdirSync(LOCAL, { recursive: true });
+  const index = createWriteStream(join(LOCAL, 'index.json'));
+  index.write(`{"pulled_at":${JSON.stringify(at)},"entries":[`);
+  let total = 0;
+  const write = async (u, ds, batch) => {
+    const got = await loadCopies(db, batch);
+    const dir = join(LOCAL, String(u), ds);
     mkdirSync(dir, { recursive: true });
-    const file = encodeURIComponent(r.entry_key) + '.json.gz';
-    writeFileSync(join(dir, file), Buffer.from(r.data_gz, 'base64'));
-    index.push({ universe_id: r.universe_id, datastore: r.datastore, entry_key: r.entry_key, user_id: r.user_id,
-                 revision_id: r.revision_id, captured_at: r.captured_at, file: join(String(r.universe_id), r.datastore, file) });
+    for (const c of batch) {
+      const e = got.get(c);
+      if (!e) { console.error(`  ! ${ds}/${maskKey(c.k)}: bytes not found`); process.exitCode = 1; continue; }
+      const file = encodeURIComponent(c.k) + '.json.gz';
+      writeFileSync(join(dir, file), gzipSync(Buffer.from(JSON.stringify(e.value), 'utf8')));
+      index.write(`${total++ ? ',' : ''}\n${JSON.stringify({ universe_id: u, datastore: ds, entry_key: c.k, user_id: c.u, revision_id: c.v, captured_at: c.t,
+        users: e.users, attributes: e.attributes, file: join(String(u), ds, file) })}`);
+    }
+  };
+  for (const u of universes) for (const ds of stores) {
+    let batch = [], n = 0;
+    for await (const c of copiesAt({ db, u, ds, at })) {
+      if (n >= limit) break;
+      batch.push(c); n++;
+      if (batch.length >= 1000) { await write(u, ds, batch); batch = []; if (n % 20000 === 0) log(`  ${ds}: ${n}`); }
+    }
+    if (batch.length) await write(u, ds, batch);
   }
-  mkdirSync(root, { recursive: true });
-  writeFileSync(join(root, 'index.json'), JSON.stringify({ pulled_at: new Date().toISOString(), entries: index }, null, 1));
-  log(`pull: ${rows.length} newest saves written to ${root}`);
+  await new Promise((r) => index.end('\n]}\n', r));
+  await db.reportDownloads();
+  log(`pull: ${total} newest saves written to ${LOCAL}`);
 }
 
 // ---------- restore ----------
@@ -435,40 +158,60 @@ function keySuffixArg(args) {
   return String(v);
 }
 
-async function restoreOne(rbx, db, row, { dst, toStore, force, dryRun, keySuffix = '' }) {
-  const backup = unpackValue(row.data_gz);
-  const key = row.entry_key + keySuffix;
-  const cur = await rbx.getEntry(dst, toStore, key);
-  let value = backup;
-  if (cur && cur.state !== 'DELETED') {
-    if (isProfile(cur.value) && cur.value.MetaData?.ActiveSession && !force) {
-      return { key, result: 'skipped: player is in a game (session lock). Kick them or wait, or use --force' };
-    }
-    if (isProfile(cur.value) && isProfile(backup)) value = { ...cur.value, Data: backup.Data };
-    if (!dryRun) {
-      const json = JSON.stringify(cur.value);
-      await db.insertBackups([{
-        universe_id: dst, datastore: toStore, scope: 'global', entry_key: key, user_id: row.user_id,
-        revision_id: cur.revisionId, revision_time: cur.revisionCreateTime || null,
-        run_id: `pre-restore-${new Date().toISOString()}`, size_bytes: Buffer.byteLength(json),
-        users: cur.users || null, attributes: cur.attributes ?? null, data_gz: packValue(cur.value),
-      }]);
-    }
-  } else if (isProfile(backup)) {
-    value = { ...backup, MetaData: { ...backup.MetaData } };
-    delete value.MetaData.ActiveSession;
-    delete value.MetaData.ForceLoadSession;
-  }
-  if (dryRun) return { key, result: `would write (${cur ? 'replace' : 'create'})` };
-  await rbx.putEntry(dst, toStore, key, {
-    value, users: row.users || cur?.users, attributes: row.attributes ?? cur?.attributes, etag: cur?.etag,
+// Restores a batch: 1. read what is there now, 2. store a pre-restore copy of all of it, 3. write and read back.
+// Nothing is written before its pre-restore copy is safely stored.
+export async function restoreBatch(rbx, db, copies, { dst, toStore, force, dryRun, keySuffix = '', workers = 8 }) {
+  const saves = await loadCopies(db, copies);
+  const out = [], plan = [];
+  await pool(copies, workers, async (c) => {
+    const key = c.k + keySuffix;
+    try {
+      const save = saves.get(c);
+      if (!save) throw new Error('its bytes were not found in storage');
+      const backup = save.value;
+      const cur = await rbx.getEntry(dst, toStore, key);
+      let value = backup;
+      const exists = cur && cur.state !== 'DELETED';
+      if (exists) {
+        if (isProfile(cur.value) && cur.value.MetaData?.ActiveSession && !force) {
+          out.push({ key, result: 'skipped: player is in a game (session lock). Kick them or wait, or use --force' });
+          return;
+        }
+        if (isProfile(cur.value) && isProfile(backup)) value = { ...cur.value, Data: backup.Data };
+      } else if (isProfile(backup)) {
+        value = { ...backup, MetaData: { ...backup.MetaData } };
+        delete value.MetaData.ActiveSession;
+        delete value.MetaData.ForceLoadSession;
+      }
+      if (dryRun) { out.push({ key, result: `would write (${exists ? 'replace' : 'create'})` }); return; }
+      plan.push({ key, save, backup, value, cur, exists });
+    } catch (e) { out.push({ key, ok: false, result: maskText(e.message) }); }
   });
-  const after = await rbx.getEntry(dst, toStore, key);
-  const want = isProfile(backup) ? backup.Data : backup;
-  const got = isProfile(after?.value) ? after.value.Data : after?.value;
-  const ok = canonical(want) === canonical(got);
-  return { key, result: ok ? 'restored and verified' : 'WRITTEN BUT DOES NOT MATCH', ok };
+  if (plan.some((p) => p.exists)) {
+    const w = new Writer(db, CONFIG, dst, { now: Date.now, runId: `pre-restore-${new Date().toISOString()}`, preRestore: true });
+    const storeId = await db.storeId(dst, toStore);
+    for (const p of plan) if (p.exists) await w.add({ ds: toStore, storeId, key: p.key, entry: p.cur });
+    await w.flush();
+  }
+  await pool(plan, workers, async ({ key, save, backup, value, cur }) => {
+    try {
+      await rbx.putEntry(dst, toStore, key, { value, users: save.users || cur?.users, attributes: save.attributes ?? cur?.attributes, etag: cur?.etag });
+      const after = await rbx.getEntry(dst, toStore, key);
+      const want = isProfile(backup) ? backup.Data : backup;
+      const got = isProfile(after?.value) ? after.value.Data : after?.value;
+      const ok = canonical(want) === canonical(got);
+      out.push({ key, result: ok ? 'restored and verified' : 'WRITTEN BUT DOES NOT MATCH', ok });
+    } catch (e) { out.push({ key, ok: false, result: maskText(e.message) }); }
+  });
+  return out;
 }
+
+const whenArg = (args) => {
+  if (!args.at) return new Date().toISOString();
+  const t = new Date(args.at);
+  if (Number.isNaN(t.getTime())) throw new Error('--at must be a time like 2026-12-10T08:00:00Z');
+  return t.toISOString();
+};
 
 async function cmdRestore(args) {
   const src = universeArg(args.universe);
@@ -477,17 +220,15 @@ async function cmdRestore(args) {
   const toStore = args['to-store'] || ds;
   if (args.user === undefined || args.user === true) throw new Error('--user <userId> is required');
   const uid = Number(args.user);
-  const at = args.at ? new Date(args.at).toISOString() : new Date().toISOString();
-  const db = makeSupa();
-  const q = `/save_backups?select=*&universe_id=eq.${src}&datastore=eq.${encodeURIComponent(ds)}&user_id=eq.${uid}` +
-    `&captured_at=lte.${encodeURIComponent(at)}&run_id=not.like.pre-restore*&order=captured_at.desc&limit=1`;
-  const { data } = await db.call('GET', q);
-  if (!data.length) throw new Error(`No backup of user ${uid} in ${ds} (universe ${src}) at or before ${at}`);
-  const row = data[0];
-  log(`backup found: ${row.entry_key}, captured ${row.captured_at}, revision ${row.revision_id}`);
-  const rbx = makeRoblox(need('ROBLOX_RESTORE_KEY'));
-  const r = await restoreOne(rbx, db, row, { dst, toStore, force: !!args.force, dryRun: !!args['dry-run'], keySuffix: keySuffixArg(args) });
-  log(`${r.key} -> universe ${dst} / ${toStore}: ${r.result}`);
+  if (!Number.isInteger(uid) || uid <= 0) throw new Error('bad --user');
+  const at = whenArg(args);
+  const db = makeDb();
+  const copy = await copyOfUser({ db, u: src, ds, uid, at });
+  if (!copy) throw new Error(maskText(`No backup of user ${uid} in ${ds} (universe ${src}) at or before ${at}`));
+  log(`backup found: ${maskKey(copy.k)}, captured ${copy.t}, revision ${copy.v}${copy.old ? ' (old table)' : ''}`);
+  const rbx = makeRoblox(need('ROBLOX_RESTORE_KEY'), CONFIG);
+  const [r] = await restoreBatch(rbx, db, [copy], { dst, toStore, force: !!args.force, dryRun: !!args['dry-run'], keySuffix: keySuffixArg(args) });
+  log(`${maskKey(r.key)} -> universe ${dst} / ${toStore}: ${r.result}`);
   if (r.ok === false || r.result.startsWith('skipped')) process.exitCode = 1;
 }
 
@@ -497,82 +238,101 @@ async function cmdRestoreAll(args) {
   if (String(args.confirm) !== String(dst)) {
     throw new Error(`restore-all overwrites every save in universe ${dst}. Repeat its id: --confirm ${dst}`);
   }
-  const at = args.at ? new Date(args.at).toISOString() : new Date().toISOString();
+  const at = whenArg(args);
   const stores = args.store ? String(args.store).split(',') : CONFIG.dataStores;
-  const db = makeSupa();
-  const rbx = makeRoblox(need('ROBLOX_RESTORE_KEY'));
+  const db = makeDb();
+  const rbx = makeRoblox(need('ROBLOX_RESTORE_KEY'), { ...CONFIG, writesPerMinute: Number(args['write-rate']) || CONFIG.writesPerMinute },
+    { readsPerMinute: 2 * (Number(args['write-rate']) || CONFIG.readsPerMinute) });
   const forgotten = await db.forgottenHashes();
-  let total = 0, good = 0, skipped = 0, bad = 0;
+  const opts = { dst, force: !!args.force, dryRun: !!args['dry-run'], keySuffix: keySuffixArg(args) };
+  const n = { total: 0, good: 0, skipped: 0, bad: 0, would: 0 };
   for (const ds of stores) {
     const toStore = args['to-store'] ? (stores.length === 1 ? args['to-store'] : `${ds}${args['to-store']}`) : ds;
-    const rows = await db.selectAll(
-      `/rpc/backups_as_of?p_universe=${src}&p_datastore=${encodeURIComponent(ds)}&p_at=${encodeURIComponent(at)}&order=entry_key`, 100);
-    if (!rows.length) continue;
-    log(`${ds}: ${rows.length} saves -> universe ${dst} / ${toStore}`);
-    await pool(rows, 3, async (row) => {
-      if (row.user_id && forgotten.has(hashUser(row.user_id))) { skipped++; return; }
-      total++;
-      try {
-        const r = await restoreOne(rbx, db, row, { dst, toStore, force: !!args.force, dryRun: !!args['dry-run'], keySuffix: keySuffixArg(args) });
-        if (r.ok) good++; else if (r.result.startsWith('skipped')) { skipped++; console.log(`  ${r.key}: ${r.result}`); }
-        else if (r.ok === false) { bad++; console.error(`  ! ${r.key}: ${r.result}`); }
-      } catch (err) { bad++; console.error(`  ! ${row.entry_key}: ${err.message}`); }
-    });
+    const after = args['after-key'] && stores.length === 1 ? String(args['after-key']) : '';
+    let batch = [], count = 0;
+    const work = async () => {
+      if (!batch.length) return;
+      const b = batch; batch = [];
+      for (const r of await restoreBatch(rbx, db, b, { ...opts, toStore })) {
+        n.total++;
+        if (r.ok) n.good++;
+        else if (r.ok === false) { n.bad++; console.error(`  ! ${maskKey(r.key)}: ${r.result}`); }
+        else if (r.result.startsWith('skipped')) { n.skipped++; console.log(`  ${maskKey(r.key)}: ${r.result}`); }
+        else n.would++;
+      }
+      count += b.length;
+      if (count % 1000 < b.length) log(`  ${ds}: ${count} done, up to key ${maskKey(b.at(-1).k)}`);
+    };
+    for await (const c of copiesAt({ db, u: src, ds, at })) {
+      if (after && c.k <= after) continue;
+      if (c.u && forgotten.has(hashUser(c.u))) { n.skipped++; continue; }
+      batch.push(c);
+      if (batch.length >= 100) await work();
+    }
+    await work();
+    if (count) log(`${ds}: ${count} saves -> universe ${dst} / ${toStore}`);
   }
-  log(`restore-all: ${total} saves, ${good} restored and verified, ${skipped} skipped, ${bad} failed`);
-  if (bad) process.exitCode = 1;
+  await db.reportDownloads();
+  log(`restore-all: ${n.total} saves, ${n.good} restored and verified, ${n.would} would be written, ${n.skipped} skipped, ${n.bad} failed`);
+  if (n.bad) process.exitCode = 1;
 }
 
 // ---------- forget (right to erasure) ----------
 async function cmdForget(args) {
   if (args.user === undefined || args.user === true) throw new Error('--user <userId> is required');
-  const uid = Number(args.user);
-  if (!Number.isInteger(uid) || uid <= 0) throw new Error('bad --user');
-  await forgetUser(makeSupa(), uid);
+  const uids = String(args.user).split(',').map(Number);
+  if (uids.some((n) => !Number.isInteger(n) || n <= 0)) throw new Error('bad --user');
+  const r = await forget({ db: makeDb(), cfg: CONFIG, uids, waitMs: minutes(args.wait, 60) });
+  let files = 0;
+  const walk = (d) => { if (!existsSync(d)) return; for (const f of readdirSync(d, { withFileTypes: true })) {
+    const p = join(d, f.name);
+    if (f.isDirectory()) walk(p); else if (uids.some((id) => idInKey(id).test(decodeURIComponent(f.name)))) { rmSync(p); files++; }
+  } };
+  walk(LOCAL);
+  log(`forget: ${r.copies} copies removed (${r.bundles} bundles rewritten and the old files deleted), ${r.old} rows of the old table and ${files} local files deleted. Future exports skip them.`);
   log('Also delete their save in the game\'s data stores (Roblox requires both).');
 }
 
-// Keys like a TradeLog "<a>_<b>_<time>" hold user ids with no user_id column: match whole numbers only,
-// so forgetting 123 never touches 51123456.
-const idInKey = (uid) => new RegExp(`(^|[^0-9])${uid}([^0-9]|$)`);
-function keyHasForgottenId(key, forgotten) {
-  for (const m of String(key).match(/\d{3,}/g) || []) if (forgotten.has(hashUser(Number(m)))) return true;
-  return false;
-}
-
-async function forgetUser(db, uid) {
-  await db.call('POST', '/forgotten_users?on_conflict=user_hash', {
-    body: { user_hash: hashUser(uid) }, prefer: 'resolution=ignore-duplicates,return=minimal',
+// ---------- verify: random stored copies against Roblox, same revision. Prints counts only. ----------
+async function cmdVerify(args) {
+  const u = universeArg(args.universe);
+  const ds = args.store || 'PlayerData', want = Number(args.sample) || 50;
+  const db = makeDb(), rbx = makeRoblox(need('ROBLOX_BACKUP_KEY'), CONFIG);
+  const sid = await db.storeId(u, ds);
+  const picked = await db.rpc('backup_sample', { p_store: sid, p_n: want });
+  const saves = await loadCopies(db, picked);
+  const n = { same: 0, different: 0, missing: 0, revisionGone: 0 };
+  await pool(picked, 6, async (c) => {
+    const s = saves.get(c);
+    if (!s) { n.missing++; return; }
+    const e = await rbx.getRevision(u, ds, c.k, c.v).catch((err) => { if (err.status === 400 || err.status === 404) return null; throw err; });
+    if (!e || e.revisionId !== c.v) { n.revisionGone++; return; }
+    if (canonical(e.value) === canonical(s.value) && canonical(e.users || []) === canonical(s.users || []) &&
+        canonical(e.attributes || {}) === canonical(s.attributes || {})) n.same++; else n.different++;
   });
-  const a = await db.call('DELETE', `/save_backups?user_id=eq.${uid}`, { prefer: 'return=minimal,count=exact' });
-  const b = await db.call('DELETE', `/save_backups?user_id=is.null&entry_key=match.${encodeURIComponent(`(^|[^0-9])${uid}([^0-9]|$)`)}`, { prefer: 'return=minimal,count=exact' });
-  const n = (h) => Number(h.get('content-range')?.split('/')[1] || 0);
-  let files = 0;
-  const root = join(HERE, CONFIG.localCopyDir || 'local-copy');
-  const walk = (d) => { if (!existsSync(d)) return; for (const f of readdirSync(d, { withFileTypes: true })) {
-    const p = join(d, f.name);
-    if (f.isDirectory()) walk(p); else if (idInKey(uid).test(decodeURIComponent(f.name))) { rmSync(p); files++; }
-  } };
-  walk(root);
-  log(`forget ${process.env.CI ? 'player' : uid}: ${n(a.headers) + n(b.headers)} backup rows and ${files} local files deleted; future exports skip them.`);
+  await db.reportDownloads();
+  log(`verify ${ds}: ${picked.length} random copies: ${n.same} identical to Roblox at the same revision, ${n.different} different, ${n.missing} not readable, ${n.revisionGone} revisions no longer held by Roblox`);
+  if (n.different || n.missing || !n.same) process.exitCode = 1;
 }
 
 // ---------- main ----------
 const HELP = `Ascendia save backup
-  node backup.mjs export   --universe testing|live|<id> [--store A,B] [--full] [--list] [--resume]
-  node backup.mjs prune
+  node backup.mjs export   --universe testing|live|<id> [--store A,B] [--full] [--minutes 150] [--rate 6000]
+  node backup.mjs prune    [--minutes 40]
   node backup.mjs status
-  node backup.mjs pull     [--universe <id>]                 newest save of everyone -> local-copy/
+  node backup.mjs check    [--universes "live"] [--hours 12]  fails when the last good backup is too old
+  node backup.mjs verify   --universe <id> [--sample 50]      random copies against Roblox (reads only)
+  node backup.mjs pull     [--universe <id>] [--store A,B] [--limit N]   newest save of everyone -> local-copy/
   node backup.mjs restore  --universe <src> --user <userId> [--store PlayerData] [--at 2026-12-10T12:00:00Z]
                            [--to-universe <dst>] [--to-store <name>] [--key-suffix _X] [--dry-run] [--force]
   node backup.mjs restore-all --universe <src> --to-universe <dst> --confirm <dst> [--store A,B] [--at ...]
-                           [--to-store <suffix>] [--key-suffix _X] [--dry-run] [--force]
-  node backup.mjs forget   --user <userId>
+                           [--to-store <suffix>] [--key-suffix _X] [--write-rate 60] [--after-key <key>] [--dry-run] [--force]
+  node backup.mjs forget   --user <userId>[,<userId>]
 Writes to the live universe also need --allow-live.`;
 
 const args = parseArgs(process.argv.slice(2));
-const cmds = { export: cmdExport, prune: cmdPrune, status: cmdStatus, pull: cmdPull, restore: cmdRestore,
-               'restore-all': cmdRestoreAll, forget: cmdForget };
+const cmds = { export: cmdExport, prune: cmdPrune, status: cmdStatus, check: cmdCheck, verify: cmdVerify, pull: cmdPull,
+               restore: cmdRestore, 'restore-all': cmdRestoreAll, forget: cmdForget };
 const cmd = cmds[args._[0]];
 if (!cmd) { console.log(HELP); process.exit(args._[0] && args._[0] !== 'help' ? 1 : 0); }
-cmd(args).catch((e) => { console.error('ERROR:', e.message); process.exit(1); });
+cmd(args).catch((e) => { console.error('ERROR:', maskText(e.message)); process.exit(1); });

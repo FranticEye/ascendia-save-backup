@@ -22,10 +22,10 @@
     "_QA",
     "_RestoreTest"
   ],
-  "readsPerMinute": 150,
+  "readsPerMinute": 200,
   "writesPerMinute": 60,
   "localCopyDir": "local-copy",
-  "listsPerMinute": 200,
+  "listsPerMinute": 600,
   "changeTracking": {
     "store": "BackupChanges_v1",
     "ringHours": 168,
@@ -62,5 +62,49 @@
       ]
     ]
   },
-  "sweepSlices": 84
+  "readShare": 0.02,
+  "readsPerMinuteMax": 7500,
+  "readWorkers": 96,
+  "timeBudgetMinutes": 150,
+  "bundleBytes": 4000000,
+  "walkPagesPerRun": 1500,
+  "sweepKeysPerRun": 20000,
+  "markChunkHours": 6,
+  "alertHours": 12,
+  "sizeGuard": {
+    "steps": [
+      {
+        "storageGB": 0,
+        "databaseGB": 0,
+        "allDays": 7,
+        "dailyDays": 30,
+        "minShare": 0.3
+      },
+      {
+        "storageGB": 70,
+        "databaseGB": 5.5,
+        "allDays": 3,
+        "dailyDays": 14,
+        "minShare": 0.2
+      },
+      {
+        "storageGB": 80,
+        "databaseGB": 6.2,
+        "allDays": 1,
+        "dailyDays": 7,
+        "minShare": 0.1
+      },
+      {
+        "storageGB": 86,
+        "databaseGB": 6.6,
+        "allDays": 0,
+        "dailyDays": 1,
+        "minShare": 0.02
+      }
+    ],
+    "stopStorageGB": 92,
+    "stopDatabaseGB": 7,
+    "downloadGBPerMonth": 120
+  },
+  "firstCopyMinutes": 295
 }
