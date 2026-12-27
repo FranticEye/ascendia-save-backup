@@ -252,8 +252,22 @@ export async function runSuite({ makeDb, base, U, only }) {
     const got = await w.all();
     assert.equal(got.size, 6); assert.equal(got.get('Player_$990000000001').value.Data.v, 0); assert.equal(got.get('Player_$990077777777').value.Data.v, -2);
     assert.equal(await w.user(1, Date.UTC(2026, 0, 6)), -1);
-    await forget({ db: w.db, cfg: w.cfg, uids: [990077777777], now: w.now });
+    await forget({ db: w.db, cfg: { ...w.cfg, oldRowsLocked: false }, uids: [990077777777], now: w.now });
     assert.equal((await w.all()).size, 5);
+  });
+
+  await test('locked old rows: nothing deletes them, and an erase request is finished once they are unlocked', async () => {
+    const w = await world(5);
+    if (!w.db.addOld) return;
+    w.db.addOld(w.u, 'PlayerData', 'Player_$990077777777', 990077777777, 'OLD', '2026-01-05T00:00:00Z', { Data: { v: 1 }, MetaData: {} });
+    await w.run();
+    w.rbx.erase = [990077777777]; w.clock.now += 4 * HOUR;
+    await w.run(); await w.prune();
+    await forget({ db: w.db, cfg: w.cfg, uids: [990077777777], now: w.now });
+    assert.equal(w.db.S.old.length, 1);
+    w.cfg.oldRowsLocked = false; w.clock.now += 4 * HOUR;
+    await w.run();
+    assert.equal(w.db.S.old.length, 0);
   });
 
   await test('a damaged file is never rewritten', async () => {

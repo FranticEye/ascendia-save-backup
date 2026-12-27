@@ -106,5 +106,6 @@
     "stopDatabaseGB": 7,
     "downloadGBPerMonth": 120
   },
-  "firstCopyMinutes": 295
+  "firstCopyMinutes": 295,
+  "oldRowsLocked": true
 }

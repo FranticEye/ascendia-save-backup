@@ -107,6 +107,7 @@ export function fakeDb() {
     async oldPage(u, ds, after, limit, at) { return newestOld(u, ds, ms(at)).filter((r) => cmpKey(r.k, after) > 0).slice(0, limit).map(({ k, u: uid, v, t, id }) => ({ k, u: uid, v, t, id })); },
     async oldOfUser(u, ds, uid, at) { const r = newestOld(u, ds, ms(at)).find((x) => x.u === uid); return r ? { id: r.id, k: r.k, u: r.u, v: r.v, t: r.t } : null; },
     async oldRows(ids) { return new Map(S.old.filter((r) => ids.includes(r.id)).map((r) => [r.id, r])); },
+    async oldCountOf(uid) { return S.old.filter((r) => r.u === uid).length; },
     async oldForget(uid) { const n = S.old.length; S.old = S.old.filter((r) => r.u !== uid); return n - S.old.length; },
   };
 }

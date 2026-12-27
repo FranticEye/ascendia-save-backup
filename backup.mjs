@@ -85,7 +85,7 @@ async function cmdStatus() {
   const s = await db.usage(), g = guardLevel(CONFIG, s), sg = CONFIG.sizeGuard;
   console.log(`Copies: ${s.copies} in ${s.bundles} bundles (${gb(s.bundle_bytes)})${s.copies ? `, ${Math.round(s.bundle_bytes / s.copies)} bytes each` : ''}; ${await db.oldCount()} more in the old table`);
   console.log(`Storage: ${gb(s.storage_bytes)} (thins from ${sg.steps[1].storageGB} GB, stops at ${sg.stopStorageGB}, plan 100)`);
-  console.log(`Database: ${gb(s.db_bytes)} (thins from ${sg.steps[1].databaseGB} GB, stops at ${sg.stopDatabaseGB}, plan 8); index ${gb(s.index_bytes)}, old table ${gb(s.old_table_bytes)}${s.wal_bytes ? `, log ${gb(s.wal_bytes)}` : ''}`);
+  console.log(`Database: ${gb(s.db_bytes)} (thins from ${sg.steps[1].databaseGB} GB, stops at ${sg.stopDatabaseGB}, plan 8); index ${gb(s.index_bytes)}${s.wal_bytes ? `, log ${gb(s.wal_bytes)}` : ''}`);
   console.log(`Downloaded this month by the tool: ${gb(s.down_bytes_month)} (plan 250). Keeping all copies ${g.allDays} days, daily to ${g.dailyDays}.${g.stop ? '  *** FULL: exports refuse to add more ***' : ''}`);
 }
 
@@ -129,7 +129,7 @@ async function cmdPull(args) {
   };
   for (const u of universes) for (const ds of stores) {
     let batch = [], n = 0;
-    for await (const c of copiesAt({ db, u, ds, at })) {
+    for await (const c of copiesAt({ db, u, ds, at, newOnly: !!args['new-only'] })) {
       if (n >= limit) break;
       batch.push(c); n++;
       if (batch.length >= 1000) { await write(u, ds, batch); batch = []; if (n % 20000 === 0) log(`  ${ds}: ${n}`); }
@@ -263,7 +263,7 @@ async function cmdRestoreAll(args) {
       count += b.length;
       if (count % 1000 < b.length) log(`  ${ds}: ${count} done, up to key ${maskKey(b.at(-1).k)}`);
     };
-    for await (const c of copiesAt({ db, u: src, ds, at })) {
+    for await (const c of copiesAt({ db, u: src, ds, at, newOnly: !!args['new-only'] })) {
       if (after && c.k <= after) continue;
       if (c.u && forgotten.has(hashUser(c.u))) { n.skipped++; continue; }
       batch.push(c);
@@ -289,7 +289,7 @@ async function cmdForget(args) {
     if (f.isDirectory()) walk(p); else if (uids.some((id) => idInKey(id).test(decodeURIComponent(f.name)))) { rmSync(p); files++; }
   } };
   walk(LOCAL);
-  log(`forget: ${r.copies} copies removed (${r.bundles} bundles rewritten and the old files deleted), ${r.old} rows of the old table and ${files} local files deleted. Future exports skip them.`);
+  log(`forget: ${r.copies} copies removed (${r.bundles} bundles rewritten and the old files deleted), ${files} local files deleted. Future exports skip them. Old table: ${r.old} rows ${r.held.length ? 'KEPT, because oldRowsLocked is on in config.json: switch it off and run this again' : 'deleted'}.`);
   log('Also delete their save in the game\'s data stores (Roblox requires both).');
 }
 
