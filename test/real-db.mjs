@@ -13,7 +13,7 @@ const bundlesOf = async (u) => (await real.rest('GET', `/save_bundles?select=id,
 const makeDb = async (u) => {
   used.add(u);
   return { ...real,
-    ensureBucket: async () => {}, oldForget: async () => 0,           // never touch the old table
+    ensureBucket: async () => {}, oldForget: async () => 0, oldPage: async () => [], // never touch the old table; made-up universes have nothing in it
     forgottenHashes: async () => new Set(forgot), addForgotten: async (ids) => { for (const i of ids) forgot.add(hash(i)); },
     unusedObjects: async () => [],                                     // leave other people's files alone
     testFiles: async () => { const out = []; for (const b of await bundlesOf(u)) out.push(await real.download(b.path)); return out; },

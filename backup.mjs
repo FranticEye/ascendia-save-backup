@@ -299,19 +299,25 @@ async function cmdVerify(args) {
   const ds = args.store || 'PlayerData', want = Number(args.sample) || 50;
   const db = makeDb(), rbx = makeRoblox(need('ROBLOX_BACKUP_KEY'), CONFIG);
   const sid = await db.storeId(u, ds);
-  const picked = await db.rpc('backup_sample', { p_store: sid, p_n: want });
-  const saves = await loadCopies(db, picked);
-  const n = { same: 0, different: 0, missing: 0, revisionGone: 0 };
-  await pool(picked, 6, async (c) => {
-    const s = saves.get(c);
-    if (!s) { n.missing++; return; }
-    const e = await rbx.getRevision(u, ds, c.k, c.v).catch((err) => { if (err.status === 400 || err.status === 404) return null; throw err; });
-    if (!e || e.revisionId !== c.v) { n.revisionGone++; return; }
-    if (canonical(e.value) === canonical(s.value) && canonical(e.users || []) === canonical(s.users || []) &&
-        canonical(e.attributes || {}) === canonical(s.attributes || {})) n.same++; else n.different++;
-  });
+  // The backup key may read entries but not old revisions, so a copy can be compared only while Roblox still holds the
+  // same revision. Saves that changed since are skipped and more are drawn until enough were compared.
+  const n = { same: 0, different: 0, missing: 0, changed: 0, gone: 0 }, seen = new Set();
+  for (let round = 0; round < 6 && n.same + n.different + n.missing < want; round++) {
+    const picked = (await db.rpc('backup_sample', { p_store: sid, p_n: want })).filter((c) => !seen.has(c.k) && seen.add(c.k));
+    const saves = await loadCopies(db, picked);
+    await pool(picked, 6, async (c) => {
+      if (n.same + n.different + n.missing >= want) return;
+      const s = saves.get(c);
+      if (!s) { n.missing++; return; }
+      const e = await rbx.getEntry(u, ds, c.k);
+      if (!e) { n.gone++; return; }
+      if (e.revisionId !== c.v) { n.changed++; return; }
+      if (canonical(e.value) === canonical(s.value) && canonical(e.users || []) === canonical(s.users || []) &&
+          canonical(e.attributes || {}) === canonical(s.attributes || {})) n.same++; else n.different++;
+    });
+  }
   await db.reportDownloads();
-  log(`verify ${ds}: ${picked.length} random copies: ${n.same} identical to Roblox at the same revision, ${n.different} different, ${n.missing} not readable, ${n.revisionGone} revisions no longer held by Roblox`);
+  log(`verify ${ds}: ${n.same + n.different + n.missing} random copies compared: ${n.same} identical to Roblox at the same revision, ${n.different} different, ${n.missing} not readable from the bundles. Skipped: ${n.changed} changed since, ${n.gone} no longer in Roblox`);
   if (n.different || n.missing || !n.same) process.exitCode = 1;
 }
 
