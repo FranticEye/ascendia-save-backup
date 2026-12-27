@@ -2,18 +2,21 @@ name: Ascendia save backup
 
 on:
   schedule:
-    # GitHub often delays or drops scheduled runs (on 2026-12-10 three 4-hourly slots in a row never ran).
-    # So it is asked every hour, and the gate below skips the run unless the last good backup is 3.5 h old:
-    # a backup about every 4 hours even when some triggers are lost. A skipped trigger costs ~1 minute.
+    # Third fallback only: the real timer is pg_cron in Supabase (timer.sql). GitHub delays or drops many scheduled
+    # runs, so it is asked every hour and the gate skips the run unless the last good backup is 3.5 h old.
     - cron: "17 * * * *"
-  workflow_dispatch:         # "Run workflow" button: a backup now, or erase one player
+  workflow_dispatch:         # "Run workflow" button: a backup now, or one of the jobs below
     inputs:
       forget_user:
         description: "Roblox user id to ERASE from every backup copy (right to erasure). Leave empty for a normal backup."
         required: false
         default: ""
       first_copy:
-        description: "Full first copy of one universe (testing or live). Resumes: entries already copied are skipped."
+        description: "Read everything of one universe again (testing or live). Goes on where an unfinished first copy stopped."
+        required: false
+        default: ""
+      verify:
+        description: "Compare random stored copies of one universe (testing or live) with Roblox. Reads only."
         required: false
         default: ""
 
@@ -21,39 +24,34 @@ concurrency:
   group: save-backup
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
   backup:
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ inputs.first_copy != '' && 240 || 100 }}
+    # The tool stops itself in time with its place saved: 150 min for changes, 295 for a first copy, 40 for thinning.
+    timeout-minutes: 355
     env:
       ROBLOX_BACKUP_KEY: ${{ secrets.ROBLOX_BACKUP_KEY }}
       SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
       SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+      UNIVERSES: ${{ vars.BACKUP_UNIVERSES || 'testing' }}
     steps:
-      - name: Gate (scheduled runs only run when the last good backup is 3.5 h old)
-        id: gate
-        run: |
-          # PAUSED 2026-12-27 while the tool is rebuilt: only a run with an input does anything.
-          if [ "${{ inputs.forget_user }}${{ inputs.first_copy }}" = "" ]; then echo "go=0" >> "$GITHUB_OUTPUT"; echo "paused"; exit 0; fi
-          if [ "${{ github.event_name }}" != "schedule" ]; then echo "go=1" >> "$GITHUB_OUTPUT"; exit 0; fi
-          base="${SUPABASE_URL%/}"; base="${base%/rest/v1}"
-          last=$(curl -fsS -H "apikey: $SUPABASE_SECRET_KEY" \
-            "$base/rest/v1/backup_runs?select=started_at&status=in.(ok,partial)&order=started_at.desc&limit=1" \
-            | jq -r '.[0].started_at // empty') || last=""
-          if [ -z "$last" ]; then echo "go=1" >> "$GITHUB_OUTPUT"; exit 0; fi
-          age=$(( $(date +%s) - $(date -d "$last" +%s) ))
-          echo "last good backup started $last, $((age / 60)) min ago"
-          if [ "$age" -ge 12600 ]; then echo "go=1" >> "$GITHUB_OUTPUT"; else echo "go=0" >> "$GITHUB_OUTPUT"; echo "recent enough: skipping"; fi
-
       - uses: actions/checkout@v4
-        if: steps.gate.outputs.go == '1'
       - uses: actions/setup-node@v4
-        if: steps.gate.outputs.go == '1'
         with:
           node-version: "22"
 
+      - name: Gate (paused)
+        id: gate
+        run: |
+          # PAUSED 2026-12-27: only a run with an input does anything, until the owner has approved the change to the
+          # old clean-up and the timers.
+          echo "go=0" >> "$GITHUB_OUTPUT"; echo "paused"
+
       - name: Erase one player from all backups
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.forget_user != '' }}
+        if: ${{ inputs.forget_user != '' }}
         env:
           FORGET_USER: ${{ inputs.forget_user }}
         run: |
@@ -61,21 +59,31 @@ jobs:
           if ! [[ "$FORGET_USER" =~ ^[0-9]{1,20}$ ]]; then echo "forget_user must be a numeric Roblox user id"; exit 1; fi
           node backup.mjs forget --user "$FORGET_USER"
 
-      - name: Full first copy (resumable)
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.first_copy != '' && inputs.forget_user == '' }}
+      - name: Compare stored copies with Roblox
+        if: ${{ inputs.verify != '' && inputs.forget_user == '' }}
+        env:
+          VERIFY: ${{ inputs.verify }}
+        run: |
+          if ! [[ "$VERIFY" =~ ^(testing|live)$ ]]; then echo "verify must be testing or live"; exit 1; fi
+          node backup.mjs verify --universe "$VERIFY" --sample 50
+          node backup.mjs status
+
+      - name: Read everything again (resumable)
+        if: ${{ inputs.first_copy != '' && inputs.forget_user == '' && inputs.verify == '' }}
         env:
           FIRST_COPY: ${{ inputs.first_copy }}
         run: |
           if ! [[ "$FIRST_COPY" =~ ^(testing|live)$ ]]; then echo "first_copy must be testing or live"; exit 1; fi
-          node backup.mjs export --universe "$FIRST_COPY" --full --resume
+          node backup.mjs export --universe "$FIRST_COPY" --full
+          node backup.mjs status
 
-      - name: Export saves
-        if: ${{ steps.gate.outputs.go == '1' && (github.event_name != 'workflow_dispatch' || (inputs.forget_user == '' && inputs.first_copy == '')) }}
-        env:
-          UNIVERSES: ${{ vars.BACKUP_UNIVERSES }}
+      - name: Export saves, then thin old copies
+        if: ${{ steps.gate.outputs.go == '1' && inputs.forget_user == '' && inputs.first_copy == '' && inputs.verify == '' }}
         run: |
           status=0
-          for u in ${UNIVERSES:-testing}; do
+          for u in $UNIVERSES; do
             node backup.mjs export --universe "$u" || status=1
           done
+          node backup.mjs prune || status=1
+          node backup.mjs status || status=1
           exit $status
