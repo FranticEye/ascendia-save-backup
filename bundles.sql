@@ -199,14 +199,14 @@ language sql stable set search_path = public as $$
 
 -- Random copies for `verify`: newest copies of keys next to random points in the bundles.
 create or replace function public.backup_sample(p_store integer, p_n integer) returns jsonb
-language sql volatile set search_path = public as $
+language sql volatile set search_path = public as $$
   with b as (select id, path, bytes from save_bundles
              where universe_id = (select universe_id from backup_stores where id = p_store) order by random() limit p_n)
   select coalesce(jsonb_agg(jsonb_build_object('k', c.entry_key, 'u', c.user_id, 'v', c.revision_id, 't', c.captured_at, 'n', c.size_bytes,
       'o', c.byte_offset, 'l', c.byte_length, 'b', b.id, 'path', b.path, 'bytes', b.bytes)), '[]'::jsonb)
   from (select b.*, g.i from b cross join generate_series(1, greatest(1, ceil(p_n::real / greatest(1, (select count(*) from b)))::integer)) as g(i)) b
   cross join lateral (select * from save_copies where bundle_id = b.id and store_id = p_store::smallint and not pre_restore
-                      order by md5(entry_key || b.i::text || clock_timestamp()::text) limit 1) c $;
+                      order by md5(entry_key || b.i::text || clock_timestamp()::text) limit 1) c $$;
 
 -- Looks at bundles that are due and says which of their copies are past keeping:
 --   all copies for p_all_days, then the last one of each UTC day to p_daily_days, then only the newest of each entry.
@@ -292,26 +292,12 @@ begin
     'copies', (select coalesce(sum(entries), 0) from save_bundles),
     'bundle_bytes', (select coalesce(sum(bytes), 0) from save_bundles),
     'index_bytes', pg_total_relation_size('public.save_copies'),
-    'old_table_bytes', pg_total_relation_size('public.save_backups'),
     'down_bytes_month', (select coalesce(max(down_bytes), 0) from backup_meter where month = to_char(now() at time zone 'utc', 'YYYY-MM')));
 end $$;
 
--- ---- the old table (save_backups): still read for restores, never thinned any more ----
-create or replace function public.prune_backups() returns integer
-language sql set search_path = public as $$ select 0 $$;
-
-create or replace function public.backup_old_page(p_universe bigint, p_datastore text, p_after text, p_limit integer, p_at timestamptz)
-returns jsonb language sql stable set search_path = public as $$
-  select coalesce(jsonb_agg(jsonb_build_object('k', q.entry_key, 'u', q.user_id, 'v', q.revision_id, 't', q.captured_at, 'id', q.id)
-                            order by q.entry_key collate "C"), '[]'::jsonb)
-  from (select distinct on (entry_key collate "C") entry_key, user_id, revision_id, captured_at, id from save_backups
-        where universe_id = p_universe and datastore = p_datastore and captured_at <= p_at and run_id not like 'pre-restore%'
-          and entry_key collate "C" > p_after
-        order by entry_key collate "C", captured_at desc limit p_limit) q $$;
-
 -- For test/real-db.mjs only: removes everything of a made-up universe (ids of 9,000,000,000 and up; real ones are refused).
 create or replace function public.backup_drop_test_universe(p_universe bigint) returns void
-language plpgsql set search_path = public as $
+language plpgsql set search_path = public as $$
 begin
   if p_universe < 9000000000 or p_universe >= 9001000000 then raise exception 'not a test universe'; end if;
   delete from save_copies where bundle_id in (select id from save_bundles where universe_id = p_universe);
@@ -319,7 +305,7 @@ begin
   delete from backup_stores where universe_id = p_universe;
   delete from backup_state where universe_id = p_universe;
   delete from backup_runs where universe_id = p_universe;
-end $;
+end $$;
 
 -- ---- only the secret key may use any of this ----
 alter table public.backup_stores enable row level security;
@@ -338,7 +324,7 @@ do $$
 declare f regprocedure;
 begin
   for f in select p.oid::regprocedure from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-           where n.nspname = 'public' and (p.proname like 'backup\_%' or p.proname = 'prune_backups') loop
+           where n.nspname = 'public' and p.proname like 'backup\_%' loop
     execute format('revoke execute on function %s from public, anon, authenticated', f);
     execute format('grant execute on function %s to service_role', f);
     execute format('alter function %s set statement_timeout = ''55s''', f);

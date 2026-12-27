@@ -1,4 +1,5 @@
--- Ascendia save backups: run this once in Supabase (SQL Editor > New query > paste > Run).
+-- For a NEW project only. Do not run it on the existing one: it replaces prune_backups(), which the owner has not approved yet (2026-12-27).
+-- Ascendia save backups, the old one-row-per-save tables. For a new project: run this once, then bundles.sql, in Supabase (SQL Editor > New query > paste > Run).
 -- Safe to run again: everything is "if not exists" / "or replace".
 
 create table if not exists public.save_backups (
@@ -66,26 +67,9 @@ language sql stable security invoker set search_path = public as $$
   order by entry_key, captured_at desc
 $$;
 
--- Thinning: keep every copy for 7 days, the newest copy of each day for 30 days,
--- and always the newest copy of every entry. Pre-restore copies are kept 30 days.
+-- Old rows are never thinned any more: the bundled copies have their own retention (bundles.sql, lib/engine.mjs).
 create or replace function public.prune_backups() returns integer
-language sql security definer set search_path = public as $$
-  with ranked as (
-    select id, captured_at,
-      row_number() over (partition by universe_id, datastore, scope, entry_key order by captured_at desc) as rn_key,
-      row_number() over (partition by universe_id, datastore, scope, entry_key, (captured_at at time zone 'utc')::date
-                         order by captured_at desc) as rn_day
-    from public.save_backups
-  ), doomed as (
-    select id from ranked
-    where rn_key > 1
-      and (captured_at < now() - interval '30 days'
-           or (captured_at < now() - interval '7 days' and rn_day > 1))
-  ), del as (
-    delete from public.save_backups b using doomed d where b.id = d.id returning 1
-  )
-  select count(*)::integer from del;
-$$;
+language sql security definer set search_path = public as $$ select 0 $$;
 
 -- Lock it down: only the secret (service role) key can read or write. The public anon key sees nothing.
 alter table public.save_backups    enable row level security;

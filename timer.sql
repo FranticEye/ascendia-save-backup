@@ -1,7 +1,9 @@
+-- Do not run on the existing project yet: it restarts the timers, which the owner has not approved yet (2026-12-27).
 -- The backup timer, inside Supabase (GitHub's own schedule skipped most runs on 2026-12-10/11).
 -- pg_cron asks GitHub to start the backup workflow every 4 hours; a watchdog starts one if the
 -- last good backup is over 5 hours old. The GitHub token (fine-grained: this repo, Actions read+write)
--- lives in Supabase Vault as 'github_dispatch_token'. Applied by setup-timer.cjs; safe to re-run.
+-- lives in Supabase Vault as 'github_dispatch_token'. Applied by setup-timer.cjs, or pasted into the SQL Editor once the token is
+-- in Vault. Safe to re-run. To pause the timer: the first 'select cron.unschedule' line at the bottom, alone.
 
 create extension if not exists pg_cron;
 create extension if not exists pg_net with schema extensions;
@@ -26,18 +28,22 @@ begin
   return rid;
 end $$;
 
+-- Every universe that has ever been copied must have a good run less than 5 hours old. Nothing is started while a
+-- backup holds the lock or began less than 45 minutes ago.
 create or replace function backup_ops.watchdog() returns text
 language plpgsql security definer set search_path = public, extensions as $$
-declare last_ok timestamptz; last_any timestamptz;
+declare late boolean; busy boolean;
 begin
-  select max(started_at) into last_ok from public.backup_runs where status in ('ok', 'partial');
-  select max(started_at) into last_any from public.backup_runs;
-  if (last_ok is null or last_ok < now() - interval '5 hours')
-     and (last_any is null or last_any < now() - interval '45 minutes') then
+  select exists (select 1 from public.backup_state s where not exists (
+      select 1 from public.backup_runs r where r.universe_id = s.universe_id and r.status in ('ok', 'partial')
+        and r.started_at > now() - interval '5 hours')) into late;
+  select exists (select 1 from public.backup_lock where expires_at > now())
+      or exists (select 1 from public.backup_runs where started_at > now() - interval '45 minutes') into busy;
+  if late and not busy then
     perform backup_ops.kick();
     return 'kicked';
   end if;
-  return 'fine';
+  return case when late then 'late, but one is running' else 'fine' end;
 end $$;
 
 revoke all on function backup_ops.kick() from public, anon, authenticated;
