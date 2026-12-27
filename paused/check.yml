@@ -1,0 +1,30 @@
+name: Backup check
+
+# Notices when backups stop, whatever the reason (database down, key expired, timer dead): it only asks how old the last
+# good backup of each universe is. Over 12 h, or no answer at all, and this run FAILS, which is what GitHub mails about.
+on:
+  schedule:
+    - cron: "41 */3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backup-check
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+      UNIVERSES: ${{ vars.BACKUP_UNIVERSES || 'testing' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Is the last good backup under 12 h old?
+        run: node backup.mjs check --universes "$UNIVERSES"
