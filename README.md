@@ -27,6 +27,8 @@ or a save is wiped, it can be written back: one player, or everyone into a new g
 - **Thinning:** every copy for 7 days, then the last one of each day to 30 days. The newest copy of every save always stays.
 - **Size guard:** from 70 GB of files or a 5.5 GB database it thins earlier by itself, never the newest copies. At 92 GB or
   7 GB it stops adding and the run fails. The plan holds 100 GB of files; the database disk is 8 GB.
+- **What fills first:** the database, not the files. Each stored copy costs about 255 bytes of index, and the newest copy of
+  every save is kept for good, so it grows with every new player. Watch the database line in `status`.
 - **Cost:** Supabase Pro, $25 a month, with the **spend cap on**: going past a limit stops things instead of charging.
   Keep the cap on. The tool also limits its own downloads to 120 GB a month (the plan includes 250).
 
@@ -160,3 +162,8 @@ skipKeyPatterns). The restore key cannot delete, so these scratch keys stay in t
 2026-12-27, Testing universe: 214 saves exported with 0 errors; 30 copies compared with Roblox, all identical; one player
 restored twice (new and over an existing save) and 44 Mailbox saves with `restore-all`, all verified; `prune` ran with
 nothing to thin; `forget` with a made-up id. Restoring from the old table was a dry run only.
+
+2026-12-27, live (reads only): the first copy finished over two runs (295 + 43 minutes) with 0 read errors. Random, largest and
+newest copies were compared with Roblox: every one still at the same revision was identical. One live-format save was
+restored to a scratch key in the Testing universe: every field matched except the session lock, which a restore removes.
+Not tested yet: a normal 4-hourly live run, and thinning with real old copies.
