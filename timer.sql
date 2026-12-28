@@ -1,4 +1,3 @@
--- Do not run on the existing project yet: it restarts the timers, which the owner has not approved yet (2026-12-27).
 -- The backup timer, inside Supabase (GitHub's own schedule skipped most runs on 2026-12-10/11).
 -- pg_cron asks GitHub to start the backup workflow every 4 hours; a watchdog starts one if the
 -- last good backup is over 5 hours old. The GitHub token (fine-grained: this repo, Actions read+write)

@@ -1,4 +1,4 @@
--- For a NEW project only. Do not run it on the existing one: it replaces prune_backups(), which the owner has not approved yet (2026-12-27).
+-- For a NEW project. The existing one got its prune_backups() from here on 2026-12-28.
 -- Ascendia save backups, the old one-row-per-save tables. For a new project: run this once, then bundles.sql, in Supabase (SQL Editor > New query > paste > Run).
 -- Safe to run again: everything is "if not exists" / "or replace".
 

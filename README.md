@@ -3,8 +3,8 @@
 Copies every player's save (and the guild, mail, trade and admin stores) out of Roblox into Supabase. If the game is lost
 or a save is wiped, it can be written back: one player, or everyone into a new game.
 
-> **PAUSED since 2026-12-27.** Scheduled runs start, print "paused" and do nothing. Only runs with an input work.
-> See "Taking it off pause" below.
+> **Running since 2026-12-28.** It was paused on 2026-12-27 for the rebuild. The old database clean-up was made harmless
+> and the timers replaced on 2026-12-28, with the owner's yes. The old versions are in `paused/old-prune-and-timers.sql`.
 
 - **Where the copies live:** Supabase project "Ascendia Online" (`lifgctuswbnxdutwgldz`), private Storage bucket
   `save-bundles`: files of up to about 4 MB that each hold many gzipped saves. The database holds only a slim index
@@ -44,17 +44,15 @@ or a save is wiped, it can be written back: one player, or everyone into a new g
 | Supabase does not answer, or is read-only | Usually a full disk. Check the project's database page. |
 | Runs never start | Check the token's expiry (above), then pg_cron's history. |
 
-## Taking it off pause
+## Pausing it
 
-This needs the owner's yes, because it changes the old clean-up and the timers in the database:
+1. In Supabase's SQL editor: `select cron.unschedule(jobname) from cron.job where jobname like 'ascendia-backup%';`
+2. On GitHub: Actions > Ascendia save backup > "..." > Disable workflow.
 
-1. In the database: make the old `prune_backups()` harmless and replace the timers. The statements are in `schema.sql` and
-   `timer.sql`. Until then no old workflow version may run: its clean-up deletes old copies by age.
-2. In `backup.yml`: replace the paused gate. Scheduled runs skip when
-   `node backup.mjs check --universes "$UNIVERSES" --hours 3.5` passes; every other run goes ahead.
-3. Move `paused/check.yml` to `.github/workflows/`. It fails when the last good backup is over 12 hours old.
+To start again: enable the workflow and run `timer.sql`. The game keeps its list of changes for 168 hours, so after a longer
+pause the next run reads everything again (about 5.6 hours).
 
-`old-rows.sql` (read only) is also waiting. Without it `pull` and `restore-all` work only with `--new-only`.
+`old-rows.sql` (read only) has not been run. Without it `pull` and `restore-all` work only with `--new-only`.
 
 ## Secrets
 
@@ -85,7 +83,7 @@ node backup.mjs check                          # fails when the last good backup
 node backup.mjs verify --universe live --sample 50   # random copies against Roblox, counts only
 ```
 
-A manual backup can also be started from GitHub (not while paused): Actions > Ascendia save backup > Run workflow.
+A manual backup can also be started from GitHub: Actions > Ascendia save backup > Run workflow.
 
 ## If the game is gone (no Claude needed)
 

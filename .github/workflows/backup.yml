@@ -43,12 +43,17 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Gate (paused)
+      - name: Gate
         id: gate
+        env:
+          EVENT: ${{ github.event_name }}
         run: |
-          # PAUSED 2026-12-27: only a run with an input does anything, until the owner has approved the change to the
-          # old clean-up and the timers.
-          echo "go=0" >> "$GITHUB_OUTPUT"; echo "paused"
+          # GitHub's own schedule only steps in when the last good backup of any universe is over 3.5 h old.
+          if [ "$EVENT" = "schedule" ] && node backup.mjs check --universes "$UNIVERSES" --hours 3.5; then
+            echo "go=0" >> "$GITHUB_OUTPUT"; echo "recent backup, nothing to do"
+          else
+            echo "go=1" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Erase one player from all backups
         if: ${{ inputs.forget_user != '' }}
